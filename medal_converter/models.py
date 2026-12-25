@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+
+def default_worker_count() -> int:
+    """Pick a balanced default worker count based on logical CPU cores."""
+    return min(6, max(2, (os.cpu_count() or 4) // 2))
 
 
 @dataclass
@@ -44,6 +50,7 @@ class ClipRecord:
     db_audio_streams: list[dict] = field(default_factory=list)
     recorder_process: str = ""
     mic_device_name: str = ""
+    thumbnail_path: Path | None = None
     probed_streams: list[AudioStreamInfo] | None = None
     from_db: bool = True
 
@@ -87,14 +94,16 @@ class ConvertOptions:
     output_dir: Path
     ffmpeg_path: Path
     ffprobe_path: Path
-    mode: str = "safe"  # "safe" | "inplace"
+    mode: str = "inplace"  # "inplace" (~0 GB extra, default) | "safe" (read-only originals)
     keep_emojis: bool = True
     append_date: bool = True
     write_marks: bool = True
     write_meta: bool = True
+    copy_thumbnails: bool = True
     include_unindexed: bool = True
-    keep_inplace_backup: bool = True
-    max_workers: int = 2
+    keep_inplace_backup: bool = False
+    faststart: bool = False
+    max_workers: int = field(default_factory=default_worker_count)
     echo_settings_path: Path | None = None
 
 

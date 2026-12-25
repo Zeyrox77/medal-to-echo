@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 
 from .models import AudioStreamInfo, TrackSlotPlan
+from .mp4box import inspect_mp4
 from .paths import subprocess_kwargs
 
 ECHO_TRACK_SLOTS: tuple[tuple[int, str], ...] = (
@@ -88,6 +91,8 @@ _ROLE_TO_SLOT = {
 }
 
 _SILENT_DB_THRESHOLD = -70.0
+_SILENT_AAC_BITRATE_MAX = 3500  # Silent 48kHz stereo AAC in Medal is ~2.27 kbps; speech is 60-150+ kbps
+_MP4_FAST_EXTS = {".mp4", ".m4v", ".mov"}
 _MP4_COPY_SAFE_AUDIO_CODECS = {"aac", "mp3", "ac3", "eac3", "alac", "opus"}
 _MULTILINGUAL_MIC_TERMS = (
     "mic",
@@ -105,8 +110,74 @@ _MULTILINGUAL_MIC_TERMS = (
 )
 
 
+class SilenceCache:
+    """Thread-safe cache holding one reusable silent 48kHz stereo AAC asset for instant -c copy."""
+
+    def __init__(self, ffmpeg: Path, loop_seconds: float = 60.0) -> None:
+        self._ffmpeg = ffmpeg
+        self._loop_seconds = max(0.2, float(loop_seconds))
+        self._lock = threading.Lock()
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._path: Path | None = None
+
+    def get_file(self) -> Path:
+        with self._lock:
+            if self._path is not None and self._path.is_file():
+                return self._path
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="medal_echo_sil_")
+            target = Path(self._tmpdir.name) / "silence_48k_stereo.m4a"
+            cmd = [
+                str(self._ffmpeg),
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-f", "lavfi",
+                "-t", f"{self._loop_seconds:.3f}",
+                "-i", "anullsrc=r=48000:cl=stereo",
+                "-c:a", "aac",
+                "-b:a", "32k",
+                "-ac", "2",
+                "-f", "mp4",
+                str(target),
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                **subprocess_kwargs(),
+            )
+            if proc.returncode != 0 or not target.is_file():
+                raise RuntimeError(f"Failed to generate reusable silence track: {proc.stderr.strip()}")
+            self._path = target
+            return target
+
+    def cleanup(self) -> None:
+        with self._lock:
+            if self._tmpdir is not None:
+                try:
+                    self._tmpdir.cleanup()
+                except OSError:
+                    pass
+                self._tmpdir = None
+                self._path = None
+
+    def __enter__(self) -> SilenceCache:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.cleanup()
+
+
 def probe_streams(ffprobe: Path, video_path: Path) -> tuple[list[AudioStreamInfo], float]:
-    """Run ffprobe once on a clip and return (audio_streams, duration_seconds)."""
+    """Probe audio streams using fast MP4 box inspection first, falling back to ffprobe."""
+    if video_path.suffix.lower() in _MP4_FAST_EXTS:
+        parsed = inspect_mp4(video_path)
+        if parsed is not None and (parsed.video_count >= 1 or parsed.audio_streams):
+            return parsed.audio_streams, parsed.duration
+
     cmd = [
         str(ffprobe),
         "-v", "error",
@@ -481,24 +552,145 @@ def measure_mean_db(ffmpeg: Path, video_path: Path, audio_index: int) -> float:
         return -91.0
 
 
+def verify_echo_output(
+    ffprobe: Path,
+    video_path: Path,
+    expected_handlers: list[str],
+    orig_duration: float = 0.0,
+) -> dict:
+    """Fast structural & handler verification using MP4 box headers (ffprobe fallback)."""
+    if not video_path.is_file() or video_path.stat().st_size <= 1024:
+        video_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Remux output is missing or unexpectedly small: {video_path}")
+
+    parsed = inspect_mp4(video_path) if video_path.suffix.lower() in _MP4_FAST_EXTS else None
+    if parsed is not None:
+        info = {
+            "video_count": parsed.video_count,
+            "video_codec": parsed.video_codec,
+            "audio_count": len(parsed.audio_streams),
+            "audio_tracks": [
+                {
+                    "index": s.index,
+                    "codec": s.codec,
+                    "handler_name": s.handler_name,
+                    "title": s.title,
+                    "name": s.name,
+                }
+                for s in parsed.audio_streams
+            ],
+            "duration": parsed.duration,
+        }
+    else:
+        info = probe_video_info(ffprobe, video_path)
+
+    if info["video_count"] < 1 or info["audio_count"] != len(expected_handlers):
+        video_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Output verification failed for {video_path.name}: "
+            f"video={info['video_count']}, audio={info['audio_count']} (expected >=1 and {len(expected_handlers)})"
+        )
+
+    actual_handlers = [tr["handler_name"] for tr in info["audio_tracks"]]
+    if actual_handlers != expected_handlers:
+        video_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Handler tag mismatch for {video_path.name}: got {actual_handlers!r}, expected {expected_handlers!r}"
+        )
+
+    out_dur = float(info.get("duration") or 0.0)
+    if orig_duration > 0 and out_dur > 0:
+        tol = max(2.5, orig_duration * 0.08)
+        if abs(out_dur - orig_duration) > tol:
+            video_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Output duration mismatch for {video_path.name}: "
+                f"got {out_dur:.2f}s, expected ~{orig_duration:.2f}s"
+            )
+
+    return info
+
+
+def measure_mean_dbs_batch(ffmpeg: Path, video_path: Path, audio_indices: list[int]) -> dict[int, float]:
+    """Measure mean volume (dB) of multiple audio tracks in ONE FFmpeg invocation."""
+    if not audio_indices:
+        return {}
+    if len(audio_indices) == 1:
+        idx = audio_indices[0]
+        return {idx: measure_mean_db(ffmpeg, video_path, idx)}
+
+    # Using -filter_complex gives each volumedetect a unique index (Parsed_volumedetect_0, _1, ...)
+    cmd = [str(ffmpeg), "-hide_banner", "-nostats", "-i", str(video_path)]
+    f_parts = [f"[0:a:{idx}]volumedetect[vd{pos}]" for pos, idx in enumerate(audio_indices)]
+    cmd.extend(["-filter_complex", ";".join(f_parts)])
+    for pos in range(len(audio_indices)):
+        cmd.extend(["-map", f"[vd{pos}]"])
+    cmd.extend(["-vn", "-sn", "-f", "null", "-"])
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        **subprocess_kwargs(),
+    )
+    results: dict[int, float] = {}
+    if proc.returncode == 0:
+        current_pos: int | None = None
+        for line in proc.stderr.splitlines():
+            pm = re.search(r"Parsed_volumedetect_(\d+)", line)
+            if pm:
+                current_pos = int(pm.group(1))
+            vm = _MEAN_VOL_RE.search(line)
+            if vm and current_pos is not None and 0 <= current_pos < len(audio_indices):
+                raw = vm.group(1).lower()
+                val = -91.0 if "inf" in raw else float(raw)
+                results[audio_indices[current_pos]] = val
+
+    # Fall back per-track only for any indices missing from stderr output
+    for idx in audio_indices:
+        if idx not in results:
+            results[idx] = measure_mean_db(ffmpeg, video_path, idx)
+    return results
+
+
 def _resolve_multi_source_slots(
     ffmpeg: Path,
     src: Path,
     slots: list[TrackSlotPlan],
+    stream_map: dict[int, AudioStreamInfo] | None = None,
 ) -> list[TrackSlotPlan]:
-    """Resolve slots with multiple source tracks by dropping silent ones (avoids needless re-encode)."""
+    """Resolve multi-source slots using bitrate shortcut first, then single-pass volumedetect."""
+    stream_map = stream_map or {}
     resolved: list[TrackSlotPlan] = []
     for sl in slots:
         if sl.is_silence or len(sl.source_audio_indices) <= 1:
             resolved.append(sl)
             continue
 
-        dbs = [measure_mean_db(ffmpeg, src, idx) for idx in sl.source_audio_indices]
-        loud = [
-            (idx, name)
-            for idx, name, db in zip(sl.source_audio_indices, sl.source_names, dbs)
-            if db > _SILENT_DB_THRESHOLD
-        ]
+        # Fast path: silent Medal AAC tracks (~2.27 kbps) skip FFmpeg completely
+        known_silent: set[int] = set()
+        ambiguous: list[int] = []
+        for idx in sl.source_audio_indices:
+            info = stream_map.get(idx)
+            if info and info.codec.lower() == "aac" and 0 < info.bitrate <= _SILENT_AAC_BITRATE_MAX:
+                known_silent.add(idx)
+            else:
+                ambiguous.append(idx)
+
+        measured: dict[int, float] = {}
+        if len(ambiguous) >= 2:
+            measured = measure_mean_dbs_batch(ffmpeg, src, ambiguous)
+
+        loud: list[tuple[int, str]] = []
+        for idx, name in zip(sl.source_audio_indices, sl.source_names):
+            if idx in known_silent:
+                continue
+            if idx in measured and measured[idx] <= _SILENT_DB_THRESHOLD:
+                continue
+            loud.append((idx, name))
 
         base_label = dict(ECHO_TRACK_SLOTS)[sl.slot]
         if len(loud) == 1:
@@ -557,23 +749,42 @@ def remux_to_echo_7tracks(
     duration: float,
     slots: list[TrackSlotPlan],
     source_codecs: dict[int, str] | None = None,
+    source_streams: list[AudioStreamInfo] | None = None,
+    silence_cache: SilenceCache | None = None,
+    faststart: bool = False,
 ) -> tuple[list[TrackSlotPlan], dict]:
     """Losslessly remux src video + audio into Echo's 7-track MP4 layout at dst_tmp."""
     if len(slots) != 7:
         raise ValueError(f"Expected exactly 7 audio slots, got: {len(slots)}")
 
-    src_info = probe_video_info(ffprobe, src)
-    if src_info["video_count"] < 1:
-        raise RuntimeError(f"Clip has no video stream: {src.name}")
+    stream_map: dict[int, AudioStreamInfo] = {}
+    if source_streams is not None:
+        stream_map = {s.audio_index: s for s in source_streams}
+        if source_codecs is None:
+            source_codecs = {s.audio_index: s.codec.lower() for s in source_streams}
+        sil_dur = max(float(duration or 0.0), 0.1)
+    else:
+        parsed = inspect_mp4(src) if src.suffix.lower() in _MP4_FAST_EXTS else None
+        if parsed is not None:
+            if parsed.video_count < 1:
+                raise RuntimeError(f"Clip has no video stream: {src.name}")
+            stream_map = {s.audio_index: s for s in parsed.audio_streams}
+            if source_codecs is None:
+                source_codecs = {s.audio_index: s.codec.lower() for s in parsed.audio_streams}
+            sil_dur = max(float(duration or parsed.duration or 0.0), 0.1)
+        else:
+            src_info = probe_video_info(ffprobe, src)
+            if src_info["video_count"] < 1:
+                raise RuntimeError(f"Clip has no video stream: {src.name}")
+            if source_codecs is None:
+                source_codecs = {
+                    idx: str(tr.get("codec") or "").lower()
+                    for idx, tr in enumerate(src_info.get("audio_tracks") or [])
+                }
+            sil_dur = max(float(duration or src_info.get("duration") or 0.0), 0.1)
 
-    if source_codecs is None:
-        source_codecs = {
-            idx: str(tr.get("codec") or "").lower()
-            for idx, tr in enumerate(src_info.get("audio_tracks") or [])
-        }
-
-    resolved_slots = _resolve_multi_source_slots(ffmpeg, src, slots)
-    sil_dur = max(float(duration or src_info.get("duration") or 0.0), 0.1)
+    resolved_slots = _resolve_multi_source_slots(ffmpeg, src, slots, stream_map)
+    has_silence = any(sl.is_silence for sl in resolved_slots)
 
     cmd: list[str] = [
         str(ffmpeg),
@@ -583,16 +794,23 @@ def remux_to_echo_7tracks(
         "-i", str(src),
     ]
 
-    # One tiny silent lavfi input per silent slot (most reliable across FFmpeg builds)
+    # Reusable silent AAC asset looped & stream-copied to every silent slot (0% CPU encoding!)
+    use_cached_silence = False
     silence_input_for_slot: dict[int, int] = {}
-    next_input = 1
-    for sl in resolved_slots:
-        if sl.is_silence:
-            cmd.extend(["-f", "lavfi", "-t", f"{sil_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"])
-            silence_input_for_slot[sl.slot] = next_input
-            next_input += 1
+    if has_silence:
+        if silence_cache is not None:
+            sil_file = silence_cache.get_file()
+            cmd.extend(["-stream_loop", "-1", "-t", f"{sil_dur:.3f}", "-i", str(sil_file)])
+            use_cached_silence = True
+        else:
+            next_input = 1
+            for sl in resolved_slots:
+                if sl.is_silence:
+                    cmd.extend(["-f", "lavfi", "-t", f"{sil_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"])
+                    silence_input_for_slot[sl.slot] = next_input
+                    next_input += 1
 
-    # Build filter_complex only if any slot needs mixing (e.g. multiple active voice apps)
+    # Build filter_complex only when 2+ tracks in the same slot actually carry audio
     filters: list[str] = []
     for sl in resolved_slots:
         if sl.needs_mix and len(sl.source_audio_indices) > 1:
@@ -602,16 +820,19 @@ def remux_to_echo_7tracks(
     if filters:
         cmd.extend(["-filter_complex", ";".join(filters)])
 
-    # Copy video stream untouched
     cmd.extend(["-map", "0:v:0", "-c:v", "copy"])
 
     codec_args: list[str] = []
     meta_args: list[str] = []
     for sl in resolved_slots:
         if sl.is_silence:
-            inp_idx = silence_input_for_slot[sl.slot]
-            cmd.extend(["-map", f"{inp_idx}:a:0"])
-            codec_args.extend([f"-c:a:{sl.slot}", "aac", f"-b:a:{sl.slot}", "32k", f"-ac:a:{sl.slot}", "2"])
+            if use_cached_silence:
+                cmd.extend(["-map", "1:a:0"])
+                codec_args.extend([f"-c:a:{sl.slot}", "copy"])
+            else:
+                inp_idx = silence_input_for_slot[sl.slot]
+                cmd.extend(["-map", f"{inp_idx}:a:0"])
+                codec_args.extend([f"-c:a:{sl.slot}", "aac", f"-b:a:{sl.slot}", "32k", f"-ac:a:{sl.slot}", "2"])
         elif sl.needs_mix:
             cmd.extend(["-map", f"[mix_{sl.slot}]"])
             codec_args.extend([f"-c:a:{sl.slot}", "aac", f"-b:a:{sl.slot}", "192k", f"-ac:a:{sl.slot}", "2"])
@@ -622,10 +843,8 @@ def remux_to_echo_7tracks(
             if not src_codec or src_codec in _MP4_COPY_SAFE_AUDIO_CODECS:
                 codec_args.extend([f"-c:a:{sl.slot}", "copy"])
             else:
-                # Transcode MP4-incompatible codecs (e.g. PCM, Vorbis, FLAC) safely to AAC
                 codec_args.extend([f"-c:a:{sl.slot}", "aac", f"-b:a:{sl.slot}", "192k", f"-ac:a:{sl.slot}", "2"])
 
-        # handler_name is read by Echo; title is written by FFmpeg MP4 muxer to udta/name (VLC/Resolve/Medal)
         meta_args.extend([
             f"-metadata:s:a:{sl.slot}", f"handler_name={sl.label}",
             f"-metadata:s:a:{sl.slot}", f"title={sl.label}",
@@ -635,7 +854,9 @@ def remux_to_echo_7tracks(
 
     cmd.extend(codec_args)
     cmd.extend(meta_args)
-    cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(dst_tmp)])
+    if faststart:
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.extend(["-f", "mp4", str(dst_tmp)])
 
     dst_tmp.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -652,17 +873,6 @@ def remux_to_echo_7tracks(
             dst_tmp.unlink(missing_ok=True)
         raise RuntimeError(f"FFmpeg remux failed ({src.name}): {proc.stderr.strip()}")
 
-    if not dst_tmp.is_file() or dst_tmp.stat().st_size <= 1024:
-        if dst_tmp.exists():
-            dst_tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"Remux output is missing or unexpectedly small: {dst_tmp}")
-
-    info = probe_video_info(ffprobe, dst_tmp)
-    if info["video_count"] < 1 or info["audio_count"] != 7:
-        dst_tmp.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Output verification failed for {src.name}: "
-            f"video={info['video_count']}, audio={info['audio_count']} (expected >=1 and 7)"
-        )
-
+    expected_handlers = [sl.label for sl in resolved_slots]
+    info = verify_echo_output(ffprobe, dst_tmp, expected_handlers, orig_duration=sil_dur)
     return resolved_slots, info

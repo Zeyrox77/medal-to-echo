@@ -10,7 +10,7 @@ from .jsonb import decode_sqlite_jsonb
 from .models import BookmarkInfo, ClipRecord
 from .naming import clean_folder_name, resolve_game_name
 
-_MEDAL_ROOT_MARKERS = {"clips", "edits", "imported", "video-editor"}
+_MEDAL_ROOT_MARKERS = {"clips", "edits", "imported", "video-editor", ".thumbnails", "thumbnails"}
 
 SKIP_SCAN_DIRS = {
     "databases",
@@ -105,6 +105,7 @@ def _load_legacy_clips_json(
             raw_title = str(content.get("contentTitle") or val.get("GameTitle") or "").strip()
             created_at = int(val.get("TimeCreated") or 0)
             lid = str(val.get("uuid") or key)
+            tp_str = val.get("Image") if isinstance(val.get("Image"), str) else None
 
             meta = {
                 "title": raw_title,
@@ -123,7 +124,7 @@ def _load_legacy_clips_json(
                 vp.resolve().relative_to(medal_dir.resolve())
             except ValueError:
                 continue
-            rows.append((lid, vp, created_at, str(cid) if cid else None, meta))
+            rows.append((lid, vp, Path(tp_str) if tp_str else None, created_at, str(cid) if cid else None, meta))
 
             if cid and cid not in cat_map:
                 try:
@@ -236,15 +237,38 @@ def _read_metadata_json(conn: sqlite3.Connection) -> list[tuple]:
     # Try SQLite's built-in json(metadata) for JSONB blobs (SQLite 3.45+)
     try:
         return cur.execute(
-            "SELECT local_content_id, video_path, created_at, category_id, json(metadata) "
+            "SELECT local_content_id, video_path, thumbnail_path, created_at, category_id, json(metadata) "
             "FROM contents WHERE video_path IS NOT NULL"
         ).fetchall()
     except sqlite3.OperationalError:
         # Fallback for SQLite < 3.45 (Python 3.11 / early 3.12): decode JSONB in Python
-        return cur.execute(
-            "SELECT local_content_id, video_path, created_at, category_id, metadata "
-            "FROM contents WHERE video_path IS NOT NULL"
-        ).fetchall()
+        try:
+            return cur.execute(
+                "SELECT local_content_id, video_path, thumbnail_path, created_at, category_id, metadata "
+                "FROM contents WHERE video_path IS NOT NULL"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Minimal schema fallback (e.g. older DB without thumbnail_path column)
+            rows = cur.execute(
+                "SELECT local_content_id, video_path, created_at, category_id, metadata "
+                "FROM contents WHERE video_path IS NOT NULL"
+            ).fetchall()
+            return [(lid, vp, None, ca, cat, m) for lid, vp, ca, cat, m in rows]
+
+
+def _resolve_thumbnail_path(tp: Path | None, vp: Path, medal_dir: Path) -> Path | None:
+    if tp is not None:
+        if tp.is_file():
+            return tp
+        rec = _recover_relocated_path(tp, medal_dir)
+        if rec is not None:
+            return rec
+    stem = vp.stem
+    for folder in (".Thumbnails", "Thumbnails"):
+        cand = medal_dir / folder / f"{stem}.jpg"
+        if cand.is_file():
+            return cand
+    return None
 
 
 def load_medal_clips(
@@ -264,7 +288,7 @@ def load_medal_clips(
     }
 
     cat_map = _load_clips_json_categories(medal_db)
-    raw_rows: list[tuple[str, Path, int, str | None, dict]] = []
+    raw_rows: list[tuple[str, Path, Path | None, int, str | None, dict]] = []
 
     if medal_db is not None and medal_db.is_file():
         conn = _connect_readonly(medal_db)
@@ -274,16 +298,22 @@ def load_medal_clips(
             conn.close()
 
         stats["db_rows"] = len(rows)
-        for lid, vp_str, created_at, cat_id, meta_raw in rows:
+        for row in rows:
+            if len(row) == 6:
+                lid, vp_str, tp_str, created_at, cat_id, meta_raw = row
+            else:
+                lid, vp_str, created_at, cat_id, meta_raw = row
+                tp_str = None
             if not vp_str:
                 continue
             vp = Path(vp_str)
+            tp = Path(tp_str) if tp_str else None
             meta = _decode_metadata_blob(meta_raw)
             if meta is None:
                 stats["db_errors"] += 1
                 meta = {}
 
-            raw_rows.append((str(lid), vp, int(created_at or 0), cat_id, meta))
+            raw_rows.append((str(lid), vp, tp, int(created_at or 0), cat_id, meta))
 
             if cat_id and cat_id not in cat_map:
                 try:
@@ -297,7 +327,7 @@ def load_medal_clips(
         stats["db_rows"] = len(raw_rows)
         stats["db_errors"] += leg_errs
 
-    for lid, vp, created_at, cat_id, meta in raw_rows:
+    for lid, vp, tp, created_at, cat_id, meta in raw_rows:
         if not vp.is_file():
             recovered = _recover_relocated_path(vp, medal_dir)
             if recovered is None:
@@ -348,6 +378,7 @@ def load_medal_clips(
                 db_audio_streams=db_audio,
                 recorder_process=str(recorder.get("processName") or ""),
                 mic_device_name=str(recorder.get("microphoneDeviceName") or ""),
+                thumbnail_path=_resolve_thumbnail_path(tp, vp, medal_dir),
                 from_db=True,
             )
         )
@@ -390,6 +421,7 @@ def load_medal_clips(
                         size_bytes=st.st_size,
                         duration=0.0,
                         is_edit=is_edit,
+                        thumbnail_path=_resolve_thumbnail_path(None, fp, medal_dir),
                         from_db=False,
                     )
                 )

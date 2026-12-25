@@ -11,9 +11,17 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __app_name__, __version__
 from .audio import probe_video_info
-from .converter import execute_plans, scan_and_plan
+from .converter import (
+    cleanup_orphan_temps,
+    delete_inplace_backups,
+    execute_plans,
+    list_inplace_backups,
+    replan_records,
+    restore_inplace_backups,
+    scan_and_plan,
+)
 from .echo_meta import restore_echo_clips_dir, settings_backup_path, update_echo_clips_dir
-from .models import ClipPlan, ConvertOptions
+from .models import ClipPlan, ClipRecord, ConvertOptions, default_worker_count
 from .naming import strip_emojis
 from .paths import (
     default_output_dir,
@@ -124,12 +132,21 @@ def _open_folder(path: Path) -> None:
         os.startfile(str(path))  # type: ignore[attr-defined]
 
 
-def _make_card(parent: tk.Misc, padding: int = 10, bg: str = SURFACE) -> tk.Frame:
-    outer = tk.Frame(parent, bg=BORDER, bd=0, highlightthickness=0)
+def _make_card(parent: tk.Misc, padding: int = 10, bg: str = SURFACE, border: str = BORDER) -> tk.Frame:
+    outer = tk.Frame(parent, bg=border, bd=0, highlightthickness=0)
     inner = tk.Frame(outer, bg=bg, bd=0, padx=padding, pady=padding)
     inner.pack(fill="both", expand=True, padx=1, pady=1)
     outer.inner = inner  # type: ignore[attr-defined]
     return outer
+
+
+def _norm_path_str(p: str) -> str:
+    if not p:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(p.strip()))
+    except OSError:
+        return p.strip().lower()
 
 
 class MedalConverterApp:
@@ -157,14 +174,17 @@ class MedalConverterApp:
         self.ffmpeg_path = ff
         self.ffprobe_path = fp
 
-        self.mode_var = tk.StringVar(value="safe")
+        # Space-Saver (~0 GB extra, fast, reusable silent AAC) is the default!
+        self.mode_var = tk.StringVar(value="inplace")
         self.keep_emojis_var = tk.BooleanVar(value=True)
         self.append_date_var = tk.BooleanVar(value=True)
         self.write_marks_var = tk.BooleanVar(value=True)
         self.write_meta_var = tk.BooleanVar(value=True)
+        self.copy_thumbs_var = tk.BooleanVar(value=True)
         self.include_unindexed_var = tk.BooleanVar(value=True)
-        self.keep_backup_var = tk.BooleanVar(value=True)
-        self.workers_var = tk.IntVar(value=2)
+        self.keep_backup_var = tk.BooleanVar(value=False)
+        self.faststart_var = tk.BooleanVar(value=False)
+        self.workers_var = tk.IntVar(value=default_worker_count())
 
         self.search_var = tk.StringVar(value="")
         self.filter_var = tk.StringVar(value="All clips")
@@ -174,7 +194,11 @@ class MedalConverterApp:
         self.dirty_hint_var = tk.StringVar(value="")
         self.ff_path_var = tk.StringVar(value="")
         self.echo_dir_display_var = tk.StringVar(value="")
+        self.echo_banner_var = tk.StringVar(value="")
+        self.backup_info_var = tk.StringVar(value="Checking backups…")
 
+        self._records: list[ClipRecord] = []
+        self._db_stats: dict = {}
         self.plans: list[ClipPlan] = []
         self.plan_by_iid: dict[str, ClipPlan] = {}
         self.summary: dict = {}
@@ -188,11 +212,11 @@ class MedalConverterApp:
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
 
         self._headings = {
-            "status": ("Action", 86),
-            "game": ("Game", 122),
+            "status": ("Action", 82),
+            "game": ("Game", 120),
             "title": ("New Echo Title", 240),
             "audio": ("Audio Tracks", 185),
-            "marks": ("Marks", 52),
+            "marks": ("Marks", 50),
             "size": ("Size", 70),
         }
 
@@ -202,18 +226,20 @@ class MedalConverterApp:
         self._update_status_indicators()
         self._update_title_preview()
         self._draw_disk_meter()
+        self._on_mode_change(replan=False)
 
         self.search_var.trace_add("write", lambda *_: self._refresh_table())
         self.filter_var.trace_add("write", lambda *_: self._refresh_table())
-        self.mode_var.trace_add("write", lambda *_: self._on_setting_changed(mode=True))
-        self.keep_emojis_var.trace_add("write", lambda *_: self._on_setting_changed(preview=True))
-        self.append_date_var.trace_add("write", lambda *_: self._on_setting_changed(preview=True))
-        self.keep_backup_var.trace_add("write", lambda *_: self._on_setting_changed())
-        self.include_unindexed_var.trace_add("write", lambda *_: self._on_setting_changed())
+        self.output_dir_var.trace_add("write", lambda *_: self._update_echo_banner())
+        self.mode_var.trace_add("write", lambda *_: self._on_mode_change(replan=True))
+        self.keep_emojis_var.trace_add("write", lambda *_: self._on_replan_option_changed(preview=True))
+        self.append_date_var.trace_add("write", lambda *_: self._on_replan_option_changed(preview=True))
+        self.keep_backup_var.trace_add("write", lambda *_: self._on_replan_option_changed())
+        self.include_unindexed_var.trace_add("write", lambda *_: self._mark_rescan_needed())
 
         self._poll_queue()
         if auto_scan and self.ffprobe_path and Path(self.medal_dir_var.get()).is_dir():
-            self.root.after(220, self.start_scan)
+            self.root.after(180, self.start_scan)
 
     def _apply_responsive_geometry(self) -> None:
         sw = self.root.winfo_screenwidth()
@@ -306,7 +332,7 @@ class MedalConverterApp:
             background=SURFACE_ALT,
             foreground=TEXT,
             bordercolor=BORDER,
-            padding=(7, 3),
+            padding=(8, 3),
             font=("Segoe UI", 8),
         )
         style.map("Small.TButton", background=[("active", "#2a3349"), ("disabled", SURFACE)], foreground=[("disabled", "#566075")])
@@ -319,6 +345,15 @@ class MedalConverterApp:
             font=("Segoe UI", 9, "bold"),
         )
         style.map("Primary.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#2c3654")], foreground=[("disabled", MUTED)])
+
+        style.configure(
+            "Banner.TButton",
+            background=CYAN,
+            foreground="#08111a",
+            padding=(11, 4),
+            font=("Segoe UI", 8, "bold"),
+        )
+        style.map("Banner.TButton", background=[("active", "#67d0ff"), ("disabled", "#244352")], foreground=[("disabled", MUTED)])
 
         style.configure(
             "Outline.TButton",
@@ -364,8 +399,8 @@ class MedalConverterApp:
         style.configure("Accent.Horizontal.TProgressbar", troughcolor=SURFACE_ALT, background=ACCENT, borderwidth=0, thickness=6)
 
     def _build_ui(self) -> None:
-        # 1. TOP HEADER (packed FIRST so it never gets pushed out)
-        header = tk.Frame(self.root, bg=SIDEBAR, height=48)
+        # 1. TOP HEADER (packed FIRST so it never clips)
+        header = tk.Frame(self.root, bg=SIDEBAR, height=46)
         header.pack(side="top", fill="x")
         header.pack_propagate(False)
 
@@ -375,11 +410,11 @@ class MedalConverterApp:
         tk.Label(header_inner, text="Medal → Echo", bg=SIDEBAR, fg=TEXT, font=("Segoe UI", 14, "bold")).pack(side="left")
         tk.Label(
             header_inner,
-            text=f"v{__version__}  ·  Lossless Clip Migrator",
+            text=f"v{__version__}  ·  Fast 0-GB Lossless Migrator",
             bg=SIDEBAR,
             fg=MUTED,
             font=("Segoe UI", 9),
-        ).pack(side="left", padx=(10, 0), pady=(3, 0))
+        ).pack(side="left", padx=(10, 0), pady=(2, 0))
 
         self.hdr_dirty_lbl = tk.Label(header_inner, textvariable=self.dirty_hint_var, bg=SIDEBAR, fg=WARNING, font=("Segoe UI", 8, "bold"))
         self.hdr_dirty_lbl.pack(side="right")
@@ -387,8 +422,7 @@ class MedalConverterApp:
         tk.Frame(self.root, bg=BORDER, height=1).pack(side="top", fill="x")
 
         # 2. BOTTOM PINNED FOOTER BAR (packed SECOND — ALWAYS 100% VISIBLE even at 840x540!)
-        footer_border = tk.Frame(self.root, bg=BORDER, height=1)
-        footer_border.pack(side="bottom", fill="x")
+        tk.Frame(self.root, bg=BORDER, height=1).pack(side="bottom", fill="x")
 
         footer = tk.Frame(self.root, bg=FOOTER, padx=12, pady=7)
         footer.pack(side="bottom", fill="x")
@@ -406,7 +440,6 @@ class MedalConverterApp:
 
         btn_row = tk.Frame(footer, bg=FOOTER)
         btn_row.pack(fill="x")
-        self.btn_row = btn_row
 
         left_btns = tk.Frame(btn_row, bg=FOOTER)
         left_btns.pack(side="left")
@@ -426,18 +459,15 @@ class MedalConverterApp:
         right_btns = tk.Frame(btn_row, bg=FOOTER)
         right_btns.pack(side="right")
 
-        self.btn_echo_switch = ttk.Button(right_btns, text="Switch Echo", command=self._switch_echo_dir)
-        self.btn_echo_switch.pack(side="left", padx=(0, 5))
-
         self.btn_open_out = ttk.Button(right_btns, text="Open Folder", command=self._open_output_dir)
         self.btn_open_out.pack(side="left")
 
-        # 3. MAIN BODY (packed LAST so it flexibly absorbs all remaining height)
+        # 3. MAIN BODY (packed LAST)
         body = tk.Frame(self.root, bg=BG)
         body.pack(side="top", fill="both", expand=True)
 
         # Left Navigation Sidebar
-        sidebar = tk.Frame(body, bg=SIDEBAR, width=184)
+        sidebar = tk.Frame(body, bg=SIDEBAR, width=186)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
         tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
@@ -472,6 +502,9 @@ class MedalConverterApp:
         self.dot_ff, self.lbl_ff = self._add_status_line(sc, "FFmpeg")
         self.btn_locate_ff_side = ttk.Button(sc, text="Locate FFmpeg…", style="Small.TButton", command=self._locate_ffmpeg)
         self.dot_echo, self.lbl_echo = self._add_status_line(sc, "Echo")
+        self.dot_bak, self.lbl_bak = self._add_status_line(sc, "Backups")
+        self.lbl_bak.configure(cursor="hand2")
+        self.lbl_bak.bind("<Button-1>", lambda _e: self._show_page("settings"))
 
         # Content Page Container
         self.content = tk.Frame(body, bg=BG)
@@ -509,9 +542,34 @@ class MedalConverterApp:
                 row.configure(bg=SIDEBAR)
                 indicator.configure(bg=SIDEBAR)
                 lbl.configure(bg=SIDEBAR, fg=MUTED)
+        if key == "settings":
+            self._refresh_backup_status()
 
     def _build_clips_page(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG, padx=12, pady=10)
+
+        # PROMINENT TOP ECHO CONNECTION BANNER (always 1 click away!)
+        banner_outer = _make_card(page, padding=7, bg="#182132", border="#2d4061")
+        banner_outer.pack(fill="x", pady=(0, 8))
+        self.echo_banner_outer = banner_outer
+        bn = banner_outer.inner  # type: ignore[attr-defined]
+        self.echo_banner_inner = bn
+
+        self.echo_banner_dot = tk.Label(bn, text="●", bg="#182132", fg=WARNING, font=("Segoe UI", 9))
+        self.echo_banner_dot.pack(side="left", padx=(2, 6))
+        self.echo_banner_lbl = tk.Label(
+            bn,
+            textvariable=self.echo_banner_var,
+            bg="#182132",
+            fg=TEXT,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.echo_banner_lbl.pack(side="left", fill="x", expand=True)
+
+        self.btn_echo_banner_restore = ttk.Button(bn, text="Restore", style="Small.TButton", command=self._restore_echo_dir)
+        self.btn_echo_banner = ttk.Button(bn, text="Switch Echo", style="Banner.TButton", command=self._switch_echo_dir)
+        self.btn_echo_banner.pack(side="right", padx=(6, 0))
 
         # 4 Compact Stat Cards
         stats_row = tk.Frame(page, bg=BG)
@@ -519,14 +577,14 @@ class MedalConverterApp:
         for i in range(4):
             stats_row.columnconfigure(i, weight=1, uniform="stat")
 
-        self.stat_total_val, self.stat_total_sub = self._make_stat_card(stats_row, 0, "CLIPS FOUND", "—", "Run scan to inspect", TEXT)
+        self.stat_total_val, self.stat_total_sub = self._make_stat_card(stats_row, 0, "CLIPS FOUND", "—", "Scanning…", TEXT)
         self.stat_remux_val, self.stat_remux_sub = self._make_stat_card(stats_row, 1, "7-TRACK REMUX", "—", "Game · Voice · Mic", WARNING)
         self.stat_link_val, self.stat_link_sub = self._make_stat_card(stats_row, 2, "HARDLINKS", "—", "0 GB extra space", SUCCESS)
 
         space_outer = _make_card(stats_row, padding=8)
         space_outer.grid(row=0, column=3, sticky="nsew", padx=(4, 0))
         sp = space_outer.inner  # type: ignore[attr-defined]
-        tk.Label(sp, text="DISK SPACE", bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+        tk.Label(sp, text="EXTRA SPACE", bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
         self.stat_space_val = tk.Label(sp, text="—", bg=SURFACE, fg=CYAN, font=("Segoe UI", 12, "bold"), anchor="w")
         self.stat_space_val.pack(fill="x", pady=(1, 1))
         self.stat_space_sub = tk.Label(sp, text="Free: —", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w")
@@ -535,17 +593,17 @@ class MedalConverterApp:
         self.disk_canvas.pack(fill="x", pady=(3, 0))
         self.disk_canvas.bind("<Configure>", lambda _e: self._draw_disk_meter())
 
-        # Quick Mode Strip
+        # Quick Mode Strip (live in-memory re-plan!)
         mode_outer = _make_card(page, padding=6)
         mode_outer.pack(fill="x", pady=(0, 7))
         ms = mode_outer.inner  # type: ignore[attr-defined]
 
         tk.Label(ms, text="Mode:", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(2, 6))
-        ttk.Radiobutton(ms, text="Safe (Medal untouched)", variable=self.mode_var, value="safe").pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(ms, text="Space-Saver (~0 GB extra)", variable=self.mode_var, value="inplace").pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(ms, text="Space-Saver (~0 GB extra)", variable=self.mode_var, value="inplace").pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(ms, text="Safe (Keep originals)", variable=self.mode_var, value="safe").pack(side="left", padx=(0, 14))
         ttk.Checkbutton(ms, text="Keep emojis", variable=self.keep_emojis_var).pack(side="left")
 
-        link = tk.Label(ms, text="Paths & Options →", bg=SURFACE, fg=CYAN, font=("Segoe UI", 8, "bold"), cursor="hand2")
+        link = tk.Label(ms, text="More Settings →", bg=SURFACE, fg=CYAN, font=("Segoe UI", 8, "bold"), cursor="hand2")
         link.pack(side="right", padx=(6, 2))
         link.bind("<Button-1>", lambda _e: self._show_page("settings"))
 
@@ -573,7 +631,7 @@ class MedalConverterApp:
         self.summary_lbl = tk.Label(bar, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="e")
         self.summary_lbl.pack(side="right", fill="x", expand=True)
 
-        # Collapsible Details Drawer (packed BOTTOM inside page before table so table always fills cleanly)
+        # Collapsible Selected-Clip Details Drawer
         drawer_outer = _make_card(page, padding=6)
         drawer_outer.pack(side="bottom", fill="x", pady=(6, 0))
         self.drawer_inner = drawer_outer.inner  # type: ignore[attr-defined]
@@ -592,7 +650,7 @@ class MedalConverterApp:
         self.drawer_toggle.bind("<Button-1>", lambda _e: self._toggle_details())
         self.drawer_hint = tk.Label(
             drawer_hdr,
-            text="Click a clip above to inspect paths, tracks & bookmarks",
+            text="Select a clip to inspect paths, tracks & bookmarks",
             bg=SURFACE,
             fg=MUTED,
             font=("Segoe UI", 8),
@@ -603,7 +661,7 @@ class MedalConverterApp:
         self.detail_body.pack(fill="x", pady=(4, 0))
         self.detail_text = tk.Text(
             self.detail_body,
-            height=5,
+            height=4,
             bg=SURFACE_ALT,
             fg=TEXT,
             insertbackground=TEXT,
@@ -611,14 +669,14 @@ class MedalConverterApp:
             font=("Consolas", 8),
             wrap="word",
             padx=8,
-            pady=5,
+            pady=4,
         )
         d_scroll = ttk.Scrollbar(self.detail_body, orient="vertical", command=self.detail_text.yview)
         self.detail_text.configure(yscrollcommand=d_scroll.set, state="disabled")
         self.detail_text.pack(side="left", fill="both", expand=True)
         d_scroll.pack(side="right", fill="y")
 
-        # Preview Table (fills remaining height cleanly!)
+        # Preview Table
         table_outer = _make_card(page, padding=0)
         table_outer.pack(fill="both", expand=True)
         tc = table_outer.inner  # type: ignore[attr-defined]
@@ -709,7 +767,6 @@ class MedalConverterApp:
 
         inner = tk.Frame(canvas, bg=BG, padx=14, pady=12)
         win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
 
@@ -742,37 +799,25 @@ class MedalConverterApp:
         f2 = c2.inner  # type: ignore[attr-defined]
         tk.Label(f2, text="Migration Mode", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
 
-        ttk.Radiobutton(
-            f2,
-            text="Safe / Read-Only (Recommended)",
-            variable=self.mode_var,
-            value="safe",
-        ).pack(anchor="w")
+        ttk.Radiobutton(f2, text="Space-Saver / In-Place + Hardlink (~0 GB extra, Default)", variable=self.mode_var, value="inplace").pack(anchor="w")
         tk.Label(
             f2,
-            text="Your original Medal folder is never modified. 1-track and compliant 3-track clips use NTFS hardlinks (0 GB extra); 4/5-track clips are remuxed losslessly into the Echo output folder.",
-            bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=680, justify="left", anchor="w",
-        ).pack(fill="x", padx=(22, 0), pady=(0, 8))
-
-        ttk.Radiobutton(
-            f2,
-            text="Space-Saver / In-Place + Hardlink (~0 GB extra space)",
-            variable=self.mode_var,
-            value="inplace",
-        ).pack(anchor="w")
-        tk.Label(
-            f2,
-            text="Atomically remuxes 4/5-track Medal MP4s in-place (close Medal & Echo first) and hardlinks every clip into the Echo output folder.",
+            text="Atomically remuxes 4/5-track Medal MP4s in-place (close Medal & Echo first) and hardlinks every clip into the Echo output folder — both apps share the exact same disk blocks (~0 GB extra).",
             bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=680, justify="left", anchor="w",
         ).pack(fill="x", padx=(22, 0), pady=(0, 4))
-
         self.chk_backup = ttk.Checkbutton(
             f2,
             text="Keep .medal_bak backups of original MP4s before replacing (uses extra disk space)",
             variable=self.keep_backup_var,
         )
-        self.chk_backup.pack(anchor="w", padx=(22, 0))
-        self.chk_backup.configure(state="disabled")
+        self.chk_backup.pack(anchor="w", padx=(22, 0), pady=(0, 8))
+
+        ttk.Radiobutton(f2, text="Safe / Read-Only (Medal folder 100% untouched)", variable=self.mode_var, value="safe").pack(anchor="w")
+        tk.Label(
+            f2,
+            text="Never modifies files inside Medal's folder. 1/3-track clips use NTFS hardlinks (0 GB); 4/5-track clips are written as separate remuxed copies in the Echo output folder.",
+            bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=680, justify="left", anchor="w",
+        ).pack(fill="x", padx=(22, 0))
 
         # Card 3: Naming, Metadata & Performance
         c3 = _make_card(inner, padding=12)
@@ -782,30 +827,47 @@ class MedalConverterApp:
 
         opts = tk.Frame(f3, bg=SURFACE)
         opts.pack(fill="x")
-        ttk.Checkbutton(opts, text="Keep emojis in auto-clip titles (♠️Ace, 👊3K)", variable=self.keep_emojis_var).grid(row=0, column=0, sticky="w", padx=(0, 20), pady=2)
-        ttk.Checkbutton(opts, text="Append date to custom titles (recommended)", variable=self.append_date_var).grid(row=0, column=1, sticky="w", pady=2)
-        ttk.Checkbutton(opts, text="Export event bookmarks (.marks.json / .deaths.json)", variable=self.write_marks_var).grid(row=1, column=0, sticky="w", padx=(0, 20), pady=2)
+        ttk.Checkbutton(opts, text="Keep emojis in titles (♠️Ace, 👊3K)", variable=self.keep_emojis_var).grid(row=0, column=0, sticky="w", padx=(0, 20), pady=2)
+        ttk.Checkbutton(opts, text="Append date to custom titles", variable=self.append_date_var).grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(opts, text="Export event bookmarks (.marks.json)", variable=self.write_marks_var).grid(row=1, column=0, sticky="w", padx=(0, 20), pady=2)
         ttk.Checkbutton(opts, text="Export tags, collections & favorites", variable=self.write_meta_var).grid(row=1, column=1, sticky="w", pady=2)
-        ttk.Checkbutton(opts, text="Include video files not indexed in Medal DB", variable=self.include_unindexed_var).grid(row=2, column=0, sticky="w", padx=(0, 20), pady=2)
+        ttk.Checkbutton(opts, text="Reuse Medal thumbnails (instant Echo load)", variable=self.copy_thumbs_var).grid(row=2, column=0, sticky="w", padx=(0, 20), pady=2)
+        ttk.Checkbutton(opts, text="Include unindexed video files", variable=self.include_unindexed_var).grid(row=2, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(opts, text="Web-streaming +faststart (slower)", variable=self.faststart_var).grid(row=3, column=0, sticky="w", padx=(0, 20), pady=2)
 
         w_row = tk.Frame(opts, bg=SURFACE)
-        w_row.grid(row=2, column=1, sticky="w", pady=2)
-        tk.Label(w_row, text="Parallel workers:", bg=SURFACE, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
-        ttk.Spinbox(w_row, from_=1, to=4, width=4, textvariable=self.workers_var).pack(side="left")
+        w_row.grid(row=3, column=1, sticky="w", pady=2)
+        tk.Label(w_row, text="Parallel workers (1–8):", bg=SURFACE, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        ttk.Spinbox(w_row, from_=1, to=8, width=4, textvariable=self.workers_var).pack(side="left")
 
         preview_box = tk.Frame(f3, bg=SURFACE_ALT, padx=10, pady=6)
         preview_box.pack(fill="x", pady=(8, 0))
         tk.Label(preview_box, text="Filename preview:", bg=SURFACE_ALT, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(0, 8))
         tk.Label(preview_box, textvariable=self.title_preview_var, bg=SURFACE_ALT, fg=CYAN, font=("Consolas", 9, "bold")).pack(side="left")
 
-        # Card 4: Echo Integration
+        # Card 4: Backup & Cleanup Manager
         c4 = _make_card(inner, padding=12)
-        c4.pack(fill="x", pady=(0, 4))
+        c4.pack(fill="x", pady=(0, 10))
         f4 = c4.inner  # type: ignore[attr-defined]
-        tk.Label(f4, text="Echo Integration", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
-        tk.Label(f4, textvariable=self.echo_dir_display_var, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(0, 8))
+        tk.Label(f4, text="Backup & Temp File Manager", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+        tk.Label(f4, textvariable=self.backup_info_var, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(0, 8))
 
-        eb = tk.Frame(f4, bg=SURFACE)
+        bb = tk.Frame(f4, bg=SURFACE)
+        bb.pack(fill="x")
+        self.btn_restore_baks = ttk.Button(bb, text="Restore Originals (.medal_bak)", command=self._restore_baks)
+        self.btn_restore_baks.pack(side="left", padx=(0, 8))
+        self.btn_delete_baks = ttk.Button(bb, text="Delete Backups (Free Space)", style="Danger.TButton", command=self._delete_baks)
+        self.btn_delete_baks.pack(side="left", padx=(0, 8))
+        ttk.Button(bb, text="Clean Temp Files", command=self._clean_temps).pack(side="left")
+
+        # Card 5: Echo Integration
+        c5 = _make_card(inner, padding=12)
+        c5.pack(fill="x", pady=(0, 4))
+        f5 = c5.inner  # type: ignore[attr-defined]
+        tk.Label(f5, text="Echo Integration", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+        tk.Label(f5, textvariable=self.echo_dir_display_var, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(0, 8))
+
+        eb = tk.Frame(f5, bg=SURFACE)
         eb.pack(fill="x")
         ttk.Button(eb, text="Switch Echo Folder to Output", style="Primary.TButton", command=self._switch_echo_dir).pack(side="left", padx=(0, 8))
         self.btn_echo_restore = ttk.Button(eb, text="Restore Original Echo Folder", command=self._restore_echo_dir)
@@ -816,17 +878,16 @@ class MedalConverterApp:
     def _build_log_page(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG, padx=12, pady=10)
 
-        # 4-Step Visual Quick Guide
         steps_row = tk.Frame(page, bg=BG)
         steps_row.pack(fill="x", pady=(0, 10))
         for i in range(4):
             steps_row.columnconfigure(i, weight=1, uniform="step")
 
         guide_steps = [
-            ("1. Scan", "Reads your Medal DB strictly read-only and maps titles, tracks & bookmarks."),
-            ("2. Test 1 Clip", "Converts one clip and verifies all 7 Echo audio handler tags via ffprobe."),
-            ("3. Convert All", "Hardlinks 1/3-track clips & losslessly remuxes 4/5-track clips (-c:v copy)."),
-            ("4. Press U in Echo", "Open a clip in Echo's Editor and press U to view separate Game/Voice/Mic tracks."),
+            ("1. Scan", "Sub-second MP4 box scan reads titles, tracks, bitrates & bookmarks (read-only)."),
+            ("2. Test 1 Clip", "Verifies all 7 Echo handler tags & checks duration before converting everything."),
+            ("3. Convert All", "Stream-copies video, audio & reusable silent AAC tracks for maximum speed."),
+            ("4. Switch & Press U", "Click 'Switch Echo' at the top, open Echo's Editor & press U for tracks."),
         ]
         for idx, (title, desc) in enumerate(guide_steps):
             outer = _make_card(steps_row, padding=8)
@@ -836,7 +897,6 @@ class MedalConverterApp:
             tk.Label(sc, text=title, bg=SURFACE, fg=CYAN, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
             tk.Label(sc, text=desc, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=190, justify="left", anchor="w").pack(fill="x", pady=(2, 0))
 
-        # Activity Log Card
         log_outer = _make_card(page, padding=10)
         log_outer.pack(fill="both", expand=True)
         lf = log_outer.inner  # type: ignore[attr-defined]
@@ -883,14 +943,31 @@ class MedalConverterApp:
         if extra_btn:
             ttk.Button(parent, text=extra_btn[0], command=extra_btn[1]).grid(row=row, column=3, padx=(6, 0), pady=3)  # type: ignore[arg-type]
 
-    def _on_setting_changed(self, mode: bool = False, preview: bool = False) -> None:
-        if mode:
-            state = "normal" if self.mode_var.get() == "inplace" else "disabled"
-            self.chk_backup.configure(state=state)
+    def _on_mode_change(self, replan: bool = True) -> None:
+        state = "normal" if self.mode_var.get() == "inplace" else "disabled"
+        self.chk_backup.configure(state=state)
+        if replan:
+            self._replan_live()
+
+    def _on_replan_option_changed(self, preview: bool = False) -> None:
         if preview:
             self._update_title_preview()
-        if self.plans:
-            self.dirty_hint_var.set("Settings changed — click Scan to update")
+        self._replan_live()
+
+    def _mark_rescan_needed(self) -> None:
+        if self._records:
+            self.dirty_hint_var.set("Folder option changed — click Scan to refresh")
+
+    def _replan_live(self) -> None:
+        if self._busy or not self._records:
+            return
+        options = self._build_options(silent=True)
+        if not options:
+            return
+        self.plans, self.summary = replan_records(self._records, options, self._db_stats)
+        self.dirty_hint_var.set("")
+        self._refresh_table()
+        self._update_stat_cards()
 
     def _update_title_preview(self) -> None:
         base = "♠️Ace" if self.keep_emojis_var.get() else strip_emojis("♠️Ace")
@@ -905,8 +982,7 @@ class MedalConverterApp:
         self.output_dir_var.set(str(default_output_dir(medal_dir)))
         self._log(f"Auto-detected Medal folder: {medal_dir}")
         self._update_status_indicators()
-        if self.plans:
-            self.dirty_hint_var.set("Paths changed — click Scan to update")
+        self._mark_rescan_needed()
 
     def _locate_ffmpeg(self) -> None:
         f = filedialog.askopenfilename(
@@ -939,6 +1015,7 @@ class MedalConverterApp:
                 if found:
                     self.medal_db_var.set(str(found))
             self._update_status_indicators()
+            self._mark_rescan_needed()
 
     def _browse_medal_db(self) -> None:
         f = filedialog.askopenfilename(
@@ -948,36 +1025,42 @@ class MedalConverterApp:
         if f:
             self.medal_db_var.set(f)
             self._update_status_indicators()
+            self._mark_rescan_needed()
 
     def _browse_output_dir(self) -> None:
         d = filedialog.askdirectory(initialdir=self.output_dir_var.get() or str(Path.home()), title="Select Echo Output Folder")
         if d:
             self.output_dir_var.set(d)
             self._update_status_indicators()
+            self._replan_live()
 
-    def _build_options(self) -> ConvertOptions | None:
+    def _build_options(self, silent: bool = False) -> ConvertOptions | None:
         if not self.ffmpeg_path or not self.ffprobe_path:
-            messagebox.showerror(
-                "FFmpeg Not Found",
-                "Echo's ffmpeg.exe / ffprobe.exe was not found automatically.\n"
-                "Open 'Settings & Paths' or click 'Locate FFmpeg…' in the sidebar.",
-            )
+            if not silent:
+                messagebox.showerror(
+                    "FFmpeg Not Found",
+                    "Echo's ffmpeg.exe / ffprobe.exe was not found automatically.\n"
+                    "Open 'Settings & Paths' or click 'Locate FFmpeg…' in the sidebar.",
+                )
             return None
         medal_dir = Path(self.medal_dir_var.get().strip())
         if not medal_dir.is_dir():
-            messagebox.showerror("Medal Folder Missing", f"Directory does not exist:\n{medal_dir}")
-            self._show_page("settings")
+            if not silent:
+                messagebox.showerror("Medal Folder Missing", f"Directory does not exist:\n{medal_dir}")
+                self._show_page("settings")
             return None
         db_str = self.medal_db_var.get().strip()
         medal_db = Path(db_str) if db_str else None
         if medal_db and not medal_db.is_file():
-            messagebox.showerror("Medal Database Missing", f"Database file does not exist:\n{medal_db}")
-            self._show_page("settings")
+            if not silent:
+                messagebox.showerror("Medal Database Missing", f"Database file does not exist:\n{medal_db}")
+                self._show_page("settings")
             return None
         out_str = self.output_dir_var.get().strip()
         if not out_str:
-            messagebox.showerror("Output Folder Missing", "Please choose a valid Echo output folder.")
-            self._show_page("settings")
+            if not silent:
+                messagebox.showerror("Output Folder Missing", "Please choose a valid Echo output folder.")
+                self._show_page("settings")
             return None
         return ConvertOptions(
             medal_dir=medal_dir,
@@ -990,11 +1073,70 @@ class MedalConverterApp:
             append_date=self.append_date_var.get(),
             write_marks=self.write_marks_var.get(),
             write_meta=self.write_meta_var.get(),
+            copy_thumbnails=self.copy_thumbs_var.get(),
             include_unindexed=self.include_unindexed_var.get(),
             keep_inplace_backup=self.keep_backup_var.get(),
-            max_workers=max(1, min(4, int(self.workers_var.get() or 2))),
+            faststart=self.faststart_var.get(),
+            max_workers=max(1, min(8, int(self.workers_var.get() or default_worker_count()))),
             echo_settings_path=self.echo_settings_path,
         )
+
+    def _update_echo_banner(self) -> None:
+        echo_cfg = read_echo_settings(self.echo_settings_path)
+        cur_clips = str(echo_cfg.get("clips_dir") or "")
+        out_str = self.output_dir_var.get().strip()
+        out_name = Path(out_str).name if out_str else "Output"
+        has_bak = settings_backup_path(self.echo_settings_path).is_file()
+
+        connected = bool(cur_clips and out_str and _norm_path_str(cur_clips) == _norm_path_str(out_str))
+        if connected:
+            bg, border = "#122620", "#1f5440"
+            self.echo_banner_dot.configure(fg=SUCCESS, bg=bg)
+            self.echo_banner_lbl.configure(text=f"Echo connected to: {cur_clips}", bg=bg, fg=SUCCESS)
+            self.btn_echo_banner.pack_forget()
+            if has_bak:
+                self.btn_echo_banner_restore.pack(side="right")
+            else:
+                self.btn_echo_banner_restore.pack_forget()
+        else:
+            bg, border = "#182132", "#2d4061"
+            cur_display = cur_clips if cur_clips else "Not configured"
+            self.echo_banner_dot.configure(fg=WARNING, bg=bg)
+            self.echo_banner_lbl.configure(text=f"Echo currently reads: {cur_display}", bg=bg, fg=TEXT)
+            self.btn_echo_banner.configure(text=f"Switch Echo → {out_name}")
+            if has_bak:
+                self.btn_echo_banner_restore.pack(side="right", padx=(5, 0))
+            else:
+                self.btn_echo_banner_restore.pack_forget()
+            self.btn_echo_banner.pack(side="right", padx=(6, 0))
+
+        self.echo_banner_outer.configure(bg=border)
+        self.echo_banner_inner.configure(bg=bg)
+
+    def _refresh_backup_status(self) -> None:
+        medal_dir = Path(self.medal_dir_var.get().strip())
+        if not medal_dir.is_dir():
+            self.backup_info_var.set("No Medal folder selected.")
+            self.dot_bak.configure(fg=MUTED)
+            self.lbl_bak.configure(text="—", fg=MUTED)
+            self.btn_restore_baks.configure(state="disabled")
+            self.btn_delete_baks.configure(state="disabled")
+            return
+        baks = list_inplace_backups(medal_dir)
+        if not baks:
+            self.backup_info_var.set("No .medal_bak backup files found (0 B).")
+            self.dot_bak.configure(fg=SUCCESS)
+            self.lbl_bak.configure(text="None", fg=SUCCESS)
+            self.btn_restore_baks.configure(state="disabled")
+            self.btn_delete_baks.configure(state="disabled")
+        else:
+            total_sz = sum(p.stat().st_size for p in baks if p.is_file())
+            self.backup_info_var.set(f"{len(baks)} .medal_bak backup file(s) using {format_bytes(total_sz)} in Medal folder.")
+            self.dot_bak.configure(fg=WARNING)
+            self.lbl_bak.configure(text=format_bytes(total_sz), fg=WARNING)
+            st = "disabled" if self._busy else "normal"
+            self.btn_restore_baks.configure(state=st)
+            self.btn_delete_baks.configure(state=st)
 
     def _update_status_indicators(self) -> None:
         db_p = Path(self.medal_db_var.get()) if self.medal_db_var.get().strip() else None
@@ -1029,6 +1171,8 @@ class MedalConverterApp:
 
         has_bak = settings_backup_path(self.echo_settings_path).is_file()
         self.btn_echo_restore.configure(state="normal" if (has_bak and not self._busy) else "disabled")
+        self._update_echo_banner()
+        self._refresh_backup_status()
 
     def _draw_disk_meter(self) -> None:
         w = max(1, self.disk_canvas.winfo_width())
@@ -1075,10 +1219,12 @@ class MedalConverterApp:
         self.btn_scan.configure(state=state)
         self.btn_test.configure(state=state)
         self.btn_convert.configure(state=state)
-        self.btn_echo_switch.configure(state=state)
+        self.btn_echo_banner.configure(state=state)
+        self.btn_echo_banner_restore.configure(state=state)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
         has_bak = settings_backup_path(self.echo_settings_path).is_file()
         self.btn_echo_restore.configure(state="normal" if (has_bak and not busy) else "disabled")
+        self._refresh_backup_status()
 
     def _log(self, msg: str) -> None:
         ts = dt.datetime.now().strftime("%H:%M:%S")
@@ -1112,33 +1258,38 @@ class MedalConverterApp:
                 elif kind == "log":
                     self._log(item[1])
                 elif kind == "scan_done":
-                    self.plans, self.summary = item[1], item[2]
+                    self.plans, self.summary, scan_s = item[1], item[2], item[3]
+                    self._records = [p.clip for p in self.plans]
+                    self._db_stats = {
+                        k: self.summary.get(k, 0)
+                        for k in ("db_rows", "db_existing", "db_missing", "unindexed", "db_errors")
+                    }
                     self.dirty_hint_var.set("")
                     self._refresh_table()
                     self._update_status_indicators()
                     self._update_stat_cards()
                     self._set_busy(False)
                     self._log(
-                        f"Scan complete: {self.summary['total']} clips "
+                        f"Scan complete in {scan_s:.2f}s: {self.summary['total']} clips "
                         f"({self.summary['remux']} remux, {self.summary['hardlink']} hardlink, "
                         f"{self.summary['synced']} synced, {self.summary['with_bookmarks']} with bookmarks)."
                     )
-                    self.status_text_var.set("Scan complete — preview ready.")
+                    self.status_text_var.set(f"Scan complete ({scan_s:.2f}s) — preview ready.")
                 elif kind == "convert_done":
-                    results, is_test, test_info = item[1], item[2], item[3]
+                    results, is_test, test_info, elapsed_s = item[1], item[2], item[3], item[4]
                     self._set_busy(False)
                     ok = sum(1 for r in results if r.status == "ok")
                     skip = sum(1 for r in results if r.status == "skipped")
                     err = sum(1 for r in results if r.status == "error")
-                    self.status_text_var.set(f"Done: {ok} succeeded, {skip} skipped, {err} failed.")
-                    self._log(f"Finished: {ok} succeeded, {skip} skipped, {err} failed.")
+                    self.status_text_var.set(f"Done in {elapsed_s:.1f}s: {ok} succeeded, {skip} skipped, {err} failed.")
+                    self._log(f"Finished in {elapsed_s:.1f}s: {ok} succeeded, {skip} skipped, {err} failed.")
                     if is_test and test_info:
                         messagebox.showinfo("1-Clip Test Result", test_info)
                     elif not is_test:
                         messagebox.showinfo(
                             "Migration Complete",
-                            f"Succeeded: {ok}\nSkipped: {skip}\nFailed: {err}\n\n"
-                            "Tip: Open any clip in Echo's Editor and press U ('Separate audio') to view Game, Voice Chat, and Mic tracks.",
+                            f"Completed in {elapsed_s:.1f}s\nSucceeded: {ok}\nSkipped: {skip}\nFailed: {err}\n\n"
+                            "Next step: click 'Switch Echo' at the top, then press U ('Separate audio') in Echo's Editor.",
                         )
                     if ok > 0:
                         self.start_scan()
@@ -1160,10 +1311,13 @@ class MedalConverterApp:
         self._cancel_event.clear()
         self._set_busy(True)
         self.progress["value"] = 0
-        self.status_text_var.set("Starting scan...")
+        self.status_text_var.set("Starting fast MP4 scan...")
         self._log(f"Scanning {options.medal_dir} (mode: {options.mode})...")
 
         def worker() -> None:
+            import time
+
+            t0 = time.perf_counter()
             try:
                 plans, summary = scan_and_plan(
                     options,
@@ -1171,7 +1325,7 @@ class MedalConverterApp:
                     cancel_event=self._cancel_event,
                     do_probe=True,
                 )
-                self._ui_queue.put(("scan_done", plans, summary))
+                self._ui_queue.put(("scan_done", plans, summary, time.perf_counter() - t0))
             except Exception as exc:  # noqa: BLE001
                 self._ui_queue.put(("error", str(exc)))
 
@@ -1284,21 +1438,16 @@ class MedalConverterApp:
         c = plan.clip
         self.drawer_hint.configure(text=f"{c.source_path.name}  ·  {_fmt_duration(c.duration)}  ·  {format_bytes(c.size_bytes)}")
 
-        lines = [
-            f"Original: {c.source_path}",
-            f"Target:   {plan.target_path}",
-        ]
+        lines = [f"Original: {c.source_path}", f"Target:   {plan.target_path}"]
         if c.collections or c.tags:
             lines.append(f"Tags:     {', '.join([*c.collections, *c.tags])}")
         if plan.warnings:
             lines.append(f"WARNING:  {'; '.join(plan.warnings)}")
-
         if plan.slots:
             mapped = ", ".join(f"{sl.slot}:{sl.label}" for sl in plan.slots if not sl.is_silence)
             lines.append(f"Tracks:   {mapped}")
         else:
             lines.append(f"Tracks:   {plan.track_summary}")
-
         if c.bookmarks:
             bm_str = ", ".join(f"{_fmt_duration(b.time)} {b.name}" for b in c.bookmarks[:10])
             more = f" (+{len(c.bookmarks) - 10})" if len(c.bookmarks) > 10 else ""
@@ -1328,8 +1477,8 @@ class MedalConverterApp:
             return messagebox.askyesno(
                 "Low Disk Space",
                 f"Estimated extra space: {format_bytes(extra)}\nAvailable on output drive: {format_bytes(free)}\n\n"
-                "There may not be enough free space in Safe mode.\n"
-                "Tip: Space-Saver (In-Place) mode uses almost zero extra disk space.\n\nStart anyway?",
+                "There may not be enough free space.\n"
+                "Tip: Use Space-Saver (In-Place) without backups for ~0 GB extra space.\n\nStart anyway?",
             )
         return True
 
@@ -1360,6 +1509,9 @@ class MedalConverterApp:
         self._log(f"Running 1-clip test: {chosen.target_rel} ({_action_label(chosen.action)})")
 
         def worker() -> None:
+            import time
+
+            t0 = time.perf_counter()
             try:
                 results = execute_plans(
                     [chosen],
@@ -1375,7 +1527,7 @@ class MedalConverterApp:
                     info_txt += f"\nOutput: {r.target_path}\nVideo: {vinfo['video_codec']}  |  Audio Tracks: {vinfo['audio_count']}\n"
                     for tr in vinfo["audio_tracks"]:
                         info_txt += f"  • handler_name={tr['handler_name']!r} (name={tr['name']!r})\n"
-                self._ui_queue.put(("convert_done", results, True, info_txt))
+                self._ui_queue.put(("convert_done", results, True, info_txt, time.perf_counter() - t0))
             except Exception as exc:  # noqa: BLE001
                 self._ui_queue.put(("error", str(exc)))
 
@@ -1406,7 +1558,8 @@ class MedalConverterApp:
         hl_n = sum(1 for p in pending if p.action == "hardlink")
         if not messagebox.askyesno(
             "Start Migration?",
-            f"Mode: {'Safe / Read-Only' if options.mode == 'safe' else 'Space-Saver / In-Place'}\n"
+            f"Mode: {'Space-Saver (~0 GB extra)' if options.mode == 'inplace' else 'Safe / Read-Only'}\n"
+            f"Workers: {options.max_workers}  |  Backups: {'On (.medal_bak)' if (options.mode == 'inplace' and options.keep_inplace_backup) else 'Off'}\n"
             f"Output folder: {options.output_dir}\n\n"
             f"• Pending clips: {len(pending)}\n"
             f"• Remux to 7 Echo tracks: {remux_n}\n"
@@ -1418,9 +1571,12 @@ class MedalConverterApp:
 
         self._cancel_event.clear()
         self._set_busy(True)
-        self._log(f"Starting migration of {len(pending)} clips...")
+        self._log(f"Starting fast migration of {len(pending)} clips ({options.max_workers} workers, mode={options.mode})...")
 
         def worker() -> None:
+            import time
+
+            t0 = time.perf_counter()
             try:
                 results = execute_plans(
                     pending,
@@ -1429,7 +1585,7 @@ class MedalConverterApp:
                     log_cb=lambda m: self._ui_queue.put(("log", m)),
                     cancel_event=self._cancel_event,
                 )
-                self._ui_queue.put(("convert_done", results, False, None))
+                self._ui_queue.put(("convert_done", results, False, None, time.perf_counter() - t0))
             except Exception as exc:  # noqa: BLE001
                 self._ui_queue.put(("error", str(exc)))
 
@@ -1439,6 +1595,48 @@ class MedalConverterApp:
         if self._busy:
             self._cancel_event.set()
             self.status_text_var.set("Cancelling active jobs...")
+
+    def _restore_baks(self) -> None:
+        medal_dir = Path(self.medal_dir_var.get().strip())
+        baks = list_inplace_backups(medal_dir)
+        if not baks:
+            return
+        if not messagebox.askyesno(
+            "Restore Original MP4s?",
+            f"Restore all {len(baks)} .medal_bak backup file(s) back to their original Medal filenames?\n"
+            "(This replaces the remuxed MP4 files in Medal's folder.)",
+        ):
+            return
+        restored, errs = restore_inplace_backups(medal_dir)
+        self._log(f"Restored {restored} backup(s), {errs} error(s).")
+        self._update_status_indicators()
+        messagebox.showinfo("Restore Complete", f"Restored: {restored}\nErrors: {errs}")
+        if restored > 0:
+            self.start_scan()
+
+    def _delete_baks(self) -> None:
+        medal_dir = Path(self.medal_dir_var.get().strip())
+        baks = list_inplace_backups(medal_dir)
+        if not baks:
+            return
+        total_sz = sum(p.stat().st_size for p in baks if p.is_file())
+        if not messagebox.askyesno(
+            "Delete Backup Files?",
+            f"Permanently delete {len(baks)} .medal_bak backup file(s) to free {format_bytes(total_sz)}?\n\n"
+            "Your converted clips in Medal and Echo will remain intact.",
+        ):
+            return
+        deleted, freed = delete_inplace_backups(medal_dir)
+        self._log(f"Deleted {deleted} backup(s), freed {format_bytes(freed)}.")
+        self._update_status_indicators()
+        messagebox.showinfo("Backups Deleted", f"Deleted: {deleted} file(s)\nFreed: {format_bytes(freed)}")
+
+    def _clean_temps(self) -> None:
+        medal_dir = Path(self.medal_dir_var.get().strip())
+        out_dir = Path(self.output_dir_var.get().strip())
+        removed = cleanup_orphan_temps(medal_dir, out_dir)
+        self._log(f"Cleaned {removed} temporary .echo_tmp file(s).")
+        messagebox.showinfo("Temp Files Cleaned", f"Removed {removed} leftover temporary file(s).")
 
     def _open_output_dir(self) -> None:
         out_str = self.output_dir_var.get().strip()
@@ -1454,7 +1652,7 @@ class MedalConverterApp:
             if not messagebox.askyesno(
                 "Echo Is Running",
                 "EchoClip.exe is currently running and may overwrite settings.json on exit.\n"
-                "It is recommended to close Echo first.\n\nSwitch folder anyway?",
+                "Please close Echo completely (including the system tray icon) first.\n\nSwitch folder anyway?",
             ):
                 return
         if not messagebox.askyesno(

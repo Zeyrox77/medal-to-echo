@@ -8,8 +8,23 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from medal_converter.audio import plan_audio_tracks, probe_streams, probe_video_info
-from medal_converter.converter import execute_plans, scan_and_plan
+from medal_converter.audio import (
+    SilenceCache,
+    measure_mean_dbs_batch,
+    plan_audio_tracks,
+    probe_streams,
+    probe_video_info,
+    remux_to_echo_7tracks,
+)
+from medal_converter.converter import (
+    cleanup_orphan_temps,
+    delete_inplace_backups,
+    execute_plans,
+    list_inplace_backups,
+    replan_records,
+    restore_inplace_backups,
+    scan_and_plan,
+)
 from medal_converter.echo_meta import (
     medal_bookmark_to_echo,
     merge_library_meta,
@@ -77,7 +92,7 @@ class TestAudioAndRemux(unittest.TestCase):
         cls.ffmpeg = ff
         cls.ffprobe = fp
 
-    def _run_plan_for_file(self, src: Path, out_dir: Path, mode: str, keep_backup: bool = True, **clip_kwargs):
+    def _run_plan_for_file(self, src: Path, out_dir: Path, mode: str, keep_backup: bool = False, **clip_kwargs):
         streams, dur = probe_streams(self.ffprobe, src)
         my_apps = [{"exe": "customvoice", "name": "CustomVoice", "track": "voice"}]
         needs_remux, slots, summary = plan_audio_tracks(streams, [], my_apps, "VALORANT-Win64-Shipping")
@@ -95,12 +110,10 @@ class TestAudioAndRemux(unittest.TestCase):
             bookmarks=clip_kwargs.get("bookmarks", []),
             collections=clip_kwargs.get("collections", []),
             is_favorited=clip_kwargs.get("is_favorited", False),
+            thumbnail_path=clip_kwargs.get("thumbnail_path"),
             probed_streams=streams,
         )
-        if needs_remux:
-            action = "remux_inplace_hardlink" if mode == "inplace" else "remux_copy"
-        else:
-            action = "hardlink"
+        action = ("remux_inplace_hardlink" if mode == "inplace" else "remux_copy") if needs_remux else "hardlink"
         plan = ClipPlan(
             clip=rec,
             target_folder="Valorant",
@@ -119,27 +132,90 @@ class TestAudioAndRemux(unittest.TestCase):
             ffprobe_path=self.ffprobe,
             mode=mode,
             keep_inplace_backup=keep_backup,
+            copy_thumbnails=True,
             max_workers=1,
         )
         results = execute_plans([plan], opts)
         return plan, results[0]
 
-    def test_1track_and_3track_are_hardlinked(self) -> None:
+    def test_long_clip_with_short_cached_silence_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "long_four.mp4"
+            dst = root / "long_out.mp4"
+            _make_synthetic_mp4(
+                self.ffmpeg,
+                src,
+                [
+                    ("All Audio", True),
+                    ("VALORANT-Win64-Shipping", True),
+                    ("Discord.exe", True),
+                    ("Microphone", True),
+                ],
+                duration=2.2,
+            )
+            streams, dur = probe_streams(self.ffprobe, src)
+            needs_remux, slots, _ = plan_audio_tracks(streams, [], [], "VALORANT-Win64-Shipping")
+            self.assertTrue(needs_remux)
+
+            # Force looping by creating a tiny 0.4s silence asset and applying it to a 2.2s video
+            with SilenceCache(self.ffmpeg, loop_seconds=0.4) as sil_cache:
+                _resolved, info = remux_to_echo_7tracks(
+                    self.ffmpeg,
+                    self.ffprobe,
+                    src,
+                    dst,
+                    dur,
+                    slots,
+                    source_streams=streams,
+                    silence_cache=sil_cache,
+                    faststart=False,
+                )
+            self.assertEqual(info["audio_count"], 7)
+            self.assertEqual(
+                _ffprobe_handlers(self.ffprobe, dst),
+                ["Mix", "Desktop", "Mic", "Game", "Voice chat: Discord", "Browser", "Music"],
+            )
+            self.assertAlmostEqual(info["duration"], 2.2, delta=0.2)
+
+    def test_measure_mean_dbs_batch_single_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "batch.mp4"
+            _make_synthetic_mp4(
+                self.ffmpeg,
+                src,
+                [("All Audio", True), ("Discord.exe", False), ("customvoice", True)],
+                duration=1.0,
+            )
+            dbs = measure_mean_dbs_batch(self.ffmpeg, src, [1, 2])
+            self.assertIn(1, dbs)
+            self.assertIn(2, dbs)
+            self.assertLess(dbs[1], -70.0)
+            self.assertGreater(dbs[2], -40.0)
+
+    def test_1track_and_3track_are_hardlinked_with_thumbnails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src_dir = root / "medal" / "Clips" / "Valorant"
+            thumb_dir = root / "medal" / ".Thumbnails"
             src_dir.mkdir(parents=True)
+            thumb_dir.mkdir(parents=True)
             out_dir = root / "echo"
 
             p1 = src_dir / "one.mp4"
+            t1 = thumb_dir / "one.jpg"
+            t1.write_bytes(b"\xff\xd8\xff\xe0fake-jpeg-data")
             p3 = src_dir / "three.mp4"
             _make_synthetic_mp4(self.ffmpeg, p1, [("All Audio", True)])
             _make_synthetic_mp4(self.ffmpeg, p3, [("All Audio", True), ("Game", True), ("Mic", True)])
 
-            plan1, res1 = self._run_plan_for_file(p1, out_dir, "safe")
+            plan1, res1 = self._run_plan_for_file(p1, out_dir, "safe", thumbnail_path=t1)
             self.assertEqual(res1.status, "ok")
             self.assertEqual(plan1.action, "hardlink")
             self.assertEqual(os.stat(p1).st_ino, os.stat(plan1.target_path).st_ino)
+            out_thumb = out_dir / ".thumbs" / f"{plan1.target_stem}.jpg"
+            self.assertTrue(out_thumb.is_file())
+            self.assertEqual(os.stat(t1).st_ino, os.stat(out_thumb).st_ino)
 
             plan3, res3 = self._run_plan_for_file(p3, out_dir, "safe")
             self.assertEqual(res3.status, "ok")
@@ -211,7 +287,7 @@ class TestAudioAndRemux(unittest.TestCase):
             favs = json.loads((thumbs / "favorites.json").read_text("utf-8"))
             self.assertIn(plan.target_stem, favs)
 
-    def test_5track_silent_discord_loud_custom_voice(self) -> None:
+    def test_5track_silent_discord_loud_custom_voice_fast_bitrate_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src_dir = root / "medal" / "Clips" / "Valorant"
@@ -265,10 +341,11 @@ class TestAudioAndRemux(unittest.TestCase):
                 ["Mix", "Desktop", "Mic", "Game", "Voice chat: Discord + CustomVoice", "Browser", "Music"],
             )
 
-    def test_inplace_mode_with_backup_and_hardlink(self) -> None:
+    def test_inplace_backup_manager_and_temp_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src_dir = root / "medal" / "Clips" / "Valorant"
+            medal_dir = root / "medal"
+            src_dir = medal_dir / "Clips" / "Valorant"
             src_dir.mkdir(parents=True)
             out_dir = root / "echo"
 
@@ -285,12 +362,93 @@ class TestAudioAndRemux(unittest.TestCase):
             )
             plan, res = self._run_plan_for_file(src, out_dir, "inplace", keep_backup=True)
             self.assertEqual(res.status, "ok", res.message)
-            bak = src.with_name(f"{src.name}.medal_bak")
-            self.assertTrue(bak.is_file())
-            self.assertEqual(probe_video_info(self.ffprobe, bak)["audio_count"], 4)
+            baks = list_inplace_backups(medal_dir)
+            self.assertEqual(len(baks), 1)
+            self.assertEqual(probe_video_info(self.ffprobe, baks[0])["audio_count"], 4)
             self.assertEqual(probe_video_info(self.ffprobe, src)["audio_count"], 7)
             self.assertEqual(os.stat(src).st_ino, os.stat(plan.target_path).st_ino)
             self.assertEqual(_ffprobe_handlers(self.ffprobe, plan.target_path)[4], "Voice chat: Discord")
+
+            # Temp orphan cleanup
+            orphan = src_dir / "stray.echo_tmp.mp4"
+            orphan.write_bytes(b"tmp")
+            self.assertEqual(cleanup_orphan_temps(medal_dir, out_dir), 1)
+            self.assertFalse(orphan.exists())
+
+            # Restore backup restores original 4-track MP4
+            restored, errs = restore_inplace_backups(medal_dir)
+            self.assertEqual((restored, errs), (1, 0))
+            self.assertEqual(probe_video_info(self.ffprobe, src)["audio_count"], 4)
+            self.assertEqual(list_inplace_backups(medal_dir), [])
+
+            # Re-run with keep_backup=True then delete backups
+            _plan2, res2 = self._run_plan_for_file(src, out_dir, "inplace", keep_backup=True)
+            self.assertEqual(res2.status, "ok")
+            deleted, freed = delete_inplace_backups(medal_dir)
+            self.assertEqual(deleted, 1)
+            self.assertGreater(freed, 0)
+            self.assertEqual(list_inplace_backups(medal_dir), [])
+
+    def test_safe_to_inplace_deduplication_and_live_replan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            medal_dir = root / "medal"
+            clips_dir = medal_dir / "Clips" / "Valorant"
+            clips_dir.mkdir(parents=True)
+            out_dir = root / "echo"
+
+            src = clips_dir / "four_dedup.mp4"
+            _make_synthetic_mp4(
+                self.ffmpeg,
+                src,
+                [
+                    ("All Audio", True),
+                    ("VALORANT-Win64-Shipping", True),
+                    ("Discord.exe", True),
+                    ("Microphone", True),
+                ],
+            )
+            with patch.dict("os.environ", {"APPDATA": str(root / "AppData")}):
+                # 1. Convert in Safe mode (creates separate copy, nlink==1)
+                safe_opts = ConvertOptions(
+                    medal_dir=medal_dir,
+                    medal_db=None,
+                    output_dir=out_dir,
+                    ffmpeg_path=self.ffmpeg,
+                    ffprobe_path=self.ffprobe,
+                    mode="safe",
+                    max_workers=1,
+                )
+                plans_s, _ = scan_and_plan(safe_opts, do_probe=True)
+                res_s = execute_plans(plans_s, safe_opts)
+                self.assertEqual(res_s[0].status, "ok")
+                self.assertNotEqual(os.stat(src).st_ino, os.stat(plans_s[0].target_path).st_ino)
+
+                # 2. Switch to Space-Saver (inplace) via live in-memory replan_records!
+                inplace_opts = ConvertOptions(
+                    medal_dir=medal_dir,
+                    medal_db=None,
+                    output_dir=out_dir,
+                    ffmpeg_path=self.ffmpeg,
+                    ffprobe_path=self.ffprobe,
+                    mode="inplace",
+                    keep_inplace_backup=False,
+                    max_workers=1,
+                )
+                records = [p.clip for p in plans_s]
+                plans_i, sum_i = replan_records(records, inplace_opts, {})
+                self.assertEqual(sum_i["synced"], 0)
+                self.assertEqual(plans_i[0].action, "remux_inplace_hardlink")
+
+                # 3. Execute inplace -> replaces separate copy with hardlink (0 extra GB!)
+                res_i = execute_plans(plans_i, inplace_opts)
+                self.assertEqual(res_i[0].status, "ok")
+                self.assertEqual(os.stat(src).st_ino, os.stat(plans_i[0].target_path).st_ino)
+
+                # 4. Subsequent scan in inplace mode now marks it synced!
+                plans_done, sum_done = scan_and_plan(inplace_opts, do_probe=True)
+                self.assertEqual(sum_done["synced"], 1)
+                self.assertEqual(plans_done[0].action, "skip_synced")
 
     def test_idempotent_sync_and_settings_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -309,7 +467,7 @@ class TestAudioAndRemux(unittest.TestCase):
                 output_dir=out_dir,
                 ffmpeg_path=self.ffmpeg,
                 ffprobe_path=self.ffprobe,
-                mode="safe",
+                mode="inplace",
                 max_workers=1,
             )
             with patch.dict("os.environ", {"APPDATA": str(root / "AppData")}):

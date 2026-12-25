@@ -114,6 +114,40 @@ def write_clip_sidecars(
         stale_edsound.unlink(missing_ok=True)
 
 
+def _link_or_copy_file(src: Path, dst: Path) -> bool:
+    if dst.is_file() or not src.is_file():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+        return True
+    except OSError:
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            return False
+
+
+def link_or_copy_thumbnail(
+    clip: ClipRecord,
+    medal_dir: Path,
+    thumbs_dir: Path,
+    stem: str,
+) -> bool:
+    """Hardlink (0 extra bytes) Medal's existing .jpg thumbnail into Echo's .thumbs/ folder."""
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    linked = False
+    if clip.thumbnail_path is not None:
+        linked = _link_or_copy_file(clip.thumbnail_path, thumbs_dir / f"{stem}.jpg")
+
+    # Also reuse Echo's own scrub strip if the clip was previously opened in Medal's folder
+    orig_scrub = medal_dir / ".thumbs" / f"{clip.source_path.stem}.scrub.jpg"
+    if orig_scrub.is_file():
+        _link_or_copy_file(orig_scrub, thumbs_dir / f"{stem}.scrub.jpg")
+    return linked
+
+
 def _read_json_safe(path: Path, default):
     if not path.is_file():
         return default
