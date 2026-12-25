@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class AudioStreamInfo:
+    index: int
+    audio_index: int
+    codec: str
+    name: str = ""
+    handler_name: str = ""
+    title: str = ""
+    bitrate: int = 0
+    sample_rate: int = 0
+    channels: int = 0
+    mean_db: float | None = None
+
+
+@dataclass
+class BookmarkInfo:
+    time: float
+    name: str
+    data: dict = field(default_factory=dict)
+
+
+@dataclass
+class ClipRecord:
+    content_id: str
+    source_path: Path
+    rel_folder: str
+    game: str
+    raw_title: str
+    created_at: int
+    mtime: float
+    size_bytes: int
+    duration: float
+    is_edit: bool = False
+    is_favorited: bool = False
+    tags: list[str] = field(default_factory=list)
+    collections: list[str] = field(default_factory=list)
+    bookmarks: list[BookmarkInfo] = field(default_factory=list)
+    db_audio_streams: list[dict] = field(default_factory=list)
+    recorder_process: str = ""
+    probed_streams: list[AudioStreamInfo] | None = None
+    from_db: bool = True
+
+
+@dataclass
+class TrackSlotPlan:
+    slot: int
+    role: str
+    label: str
+    source_audio_indices: list[int] = field(default_factory=list)
+    source_names: list[str] = field(default_factory=list)
+    needs_mix: bool = False
+    is_silence: bool = False
+
+
+@dataclass
+class ClipPlan:
+    clip: ClipRecord
+    target_folder: str
+    target_stem: str
+    target_path: Path
+    action: str  # "hardlink", "copy", "remux_copy", "remux_inplace_hardlink", "skip_synced"
+    needs_remux: bool
+    track_summary: str
+    slots: list[TrackSlotPlan] = field(default_factory=list)
+    estimated_extra_bytes: int = 0
+    already_synced: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def target_rel(self) -> str:
+        if self.target_folder:
+            return f"{self.target_folder}/{self.target_path.name}"
+        return self.target_path.name
+
+
+@dataclass
+class ConvertOptions:
+    medal_dir: Path
+    medal_db: Path | None
+    output_dir: Path
+    ffmpeg_path: Path
+    ffprobe_path: Path
+    mode: str = "safe"  # "safe" | "inplace"
+    keep_emojis: bool = True
+    append_date: bool = True
+    write_marks: bool = True
+    write_meta: bool = True
+    include_unindexed: bool = True
+    keep_inplace_backup: bool = True
+    max_workers: int = 2
+    echo_settings_path: Path | None = None
+
+
+@dataclass
+class ConvertResult:
+    content_id: str
+    target_path: Path | None
+    status: str  # "ok", "skipped", "error"
+    message: str
+    duration_s: float = 0.0
+    action: str = ""
+    warnings: list[str] = field(default_factory=list)

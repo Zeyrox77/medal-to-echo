@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "medal-to-echo"
+version = "1.0.0"
+description = "Losslessly migrate Medal.tv clips to Echo (EchoClip) — preserving auto-clip titles, separated audio tracks, bookmarks, and tags."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Zeyrox77" }]
+keywords = ["medal", "echoclip", "echo", "gaming-clips", "ffmpeg", "audio-tracks", "migration"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Zeyrox77/medal-to-echo"
+Repository = "https://github.com/Zeyrox77/medal-to-echo"
+Issues = "https://github.com/Zeyrox77/medal-to-echo/issues"
+
+[project.scripts]
+medal-to-echo = "medal_converter.cli:run_cli"
+
+[project.gui-scripts]
+medal-to-echo-gui = "medal_converter.gui:launch_gui"
+
+[tool.setuptools.packages.find]
+include = ["medal_converter*"]
