@@ -88,6 +88,21 @@ _ROLE_TO_SLOT = {
 }
 
 _SILENT_DB_THRESHOLD = -70.0
+_MP4_COPY_SAFE_AUDIO_CODECS = {"aac", "mp3", "ac3", "eac3", "alac", "opus"}
+_MULTILINGUAL_MIC_TERMS = (
+    "mic",
+    "microphone",
+    "mikrofon",
+    "micro",
+    "micrófono",
+    "microfono",
+    "microfone",
+    "микрофон",
+    "マイク",
+    "마이크",
+    "headset mic",
+    "line in",
+)
 
 
 def probe_streams(ffprobe: Path, video_path: Path) -> tuple[list[AudioStreamInfo], float]:
@@ -224,6 +239,7 @@ def classify_stream(
     db_title: str = "",
     my_apps: list[dict] | None = None,
     recorder_process: str = "",
+    recorder_mic_name: str = "",
 ) -> tuple[str, str]:
     """Classify an audio stream into (echo_role, pretty_app_name)."""
     eff = _effective_stream_name(stream, db_title)
@@ -245,7 +261,14 @@ def classify_stream(
         app = eff.split(":", 1)[1].strip() if ":" in eff else ""
         return "music", app
 
-    if base in ("mic", "microphone") or "microphone" in base or base.startswith("mic "):
+    if recorder_mic_name:
+        mic_low = recorder_mic_name.lower().strip()
+        if mic_low and eff and (mic_low in low or low in mic_low):
+            return "mic", ""
+
+    if base in _MULTILINGUAL_MIC_TERMS or any(
+        term in base for term in ("microphone", "mikrofon", "micrófono", "microfono", "microfone", "микрофон", "マイク", "마이크", "headset mic", "line in")
+    ) or re.search(r"\b(mic|micro)\b", base):
         return "mic", ""
 
     if base in ("desktop", "system", "all desktop sound", "system audio"):
@@ -302,12 +325,13 @@ def is_compliant_echo_3track(
     db_audio_streams: list[dict] | None = None,
     my_apps: list[dict] | None = None,
     recorder_process: str = "",
+    recorder_mic_name: str = "",
 ) -> bool:
     if len(streams) != 3:
         return False
     db_titles = _map_db_titles(db_audio_streams)
     roles = [
-        classify_stream(s, db_titles.get(s.audio_index, ""), my_apps, recorder_process)[0]
+        classify_stream(s, db_titles.get(s.audio_index, ""), my_apps, recorder_process, recorder_mic_name)[0]
         for s in streams
     ]
     return roles == ["mix", "game", "mic"]
@@ -344,6 +368,7 @@ def plan_audio_tracks(
     db_audio_streams: list[dict] | None = None,
     my_apps: list[dict] | None = None,
     recorder_process: str = "",
+    recorder_mic_name: str = "",
 ) -> tuple[bool, list[TrackSlotPlan], str]:
     """Return (needs_remux, slots, human_summary)."""
     if len(streams) == 0:
@@ -355,7 +380,7 @@ def plan_audio_tracks(
         voice = streams[4].handler_name.strip() or "Voice chat"
         return False, [], f"Already Echo 7-track ({voice})"
 
-    if is_compliant_echo_3track(streams, db_audio_streams, my_apps, recorder_process):
+    if is_compliant_echo_3track(streams, db_audio_streams, my_apps, recorder_process, recorder_mic_name):
         return False, [], "3 tracks: Mix, Game, Mic (OK)"
 
     db_titles = _map_db_titles(db_audio_streams)
@@ -369,7 +394,7 @@ def plan_audio_tracks(
         "music": [],
     }
     for s in streams:
-        role, app_name = classify_stream(s, db_titles.get(s.audio_index, ""), my_apps, recorder_process)
+        role, app_name = classify_stream(s, db_titles.get(s.audio_index, ""), my_apps, recorder_process, recorder_mic_name)
         buckets[role].append((s.audio_index, app_name))
 
     # Guarantee slot 0 (Mix) maps to stream 0
@@ -531,13 +556,24 @@ def remux_to_echo_7tracks(
     dst_tmp: Path,
     duration: float,
     slots: list[TrackSlotPlan],
+    source_codecs: dict[int, str] | None = None,
 ) -> tuple[list[TrackSlotPlan], dict]:
     """Losslessly remux src video + audio into Echo's 7-track MP4 layout at dst_tmp."""
     if len(slots) != 7:
         raise ValueError(f"Expected exactly 7 audio slots, got: {len(slots)}")
 
+    src_info = probe_video_info(ffprobe, src)
+    if src_info["video_count"] < 1:
+        raise RuntimeError(f"Clip has no video stream: {src.name}")
+
+    if source_codecs is None:
+        source_codecs = {
+            idx: str(tr.get("codec") or "").lower()
+            for idx, tr in enumerate(src_info.get("audio_tracks") or [])
+        }
+
     resolved_slots = _resolve_multi_source_slots(ffmpeg, src, slots)
-    sil_dur = max(float(duration or 0.0), 0.1)
+    sil_dur = max(float(duration or src_info.get("duration") or 0.0), 0.1)
 
     cmd: list[str] = [
         str(ffmpeg),
@@ -582,7 +618,12 @@ def remux_to_echo_7tracks(
         else:
             src_idx = sl.source_audio_indices[0]
             cmd.extend(["-map", f"0:a:{src_idx}"])
-            codec_args.extend([f"-c:a:{sl.slot}", "copy"])
+            src_codec = (source_codecs.get(src_idx) or "").lower()
+            if not src_codec or src_codec in _MP4_COPY_SAFE_AUDIO_CODECS:
+                codec_args.extend([f"-c:a:{sl.slot}", "copy"])
+            else:
+                # Transcode MP4-incompatible codecs (e.g. PCM, Vorbis, FLAC) safely to AAC
+                codec_args.extend([f"-c:a:{sl.slot}", "aac", f"-b:a:{sl.slot}", "192k", f"-ac:a:{sl.slot}", "2"])
 
         # handler_name is read by Echo; title is written by FFmpeg MP4 muxer to udta/name (VLC/Resolve/Medal)
         meta_args.extend([

@@ -65,10 +65,12 @@ def read_echo_my_apps(settings_path: Path | None = None) -> list[dict]:
 def find_echo_tools() -> tuple[Path | None, Path | None]:
     """Locate ffmpeg and ffprobe, preferring Echo's bundled binaries."""
     local = _localappdata()
+    prog_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
     search_dirs = [
         local / "Echo" / "tools",
         local / "EchoClip" / "tools",
         local / "Programs" / "Echo" / "tools",
+        prog_files / "Echo" / "tools",
     ]
     ff_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     fp_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
@@ -89,19 +91,28 @@ def find_echo_tools() -> tuple[Path | None, Path | None]:
 
 
 def find_all_medal_dbs(medal_dir: Path | None = None) -> list[Path]:
-    """Return all non-guest Medal SQLite databases sorted by size and recency."""
+    """Return Medal SQLite databases sorted by size and recency (guest DB last as fallback)."""
     candidates: list[Path] = []
+    guest_candidates: list[Path] = []
     seen: set[str] = set()
 
     def _collect(folder: Path) -> None:
         if not folder.is_dir():
             return
         for p in folder.glob("medal-*.db"):
-            if p.name.lower() == "medal-guest.db" or not p.is_file():
+            if not p.is_file():
                 continue
             key = os.path.normcase(os.path.abspath(str(p)))
-            if key not in seen:
-                seen.add(key)
+            if key in seen:
+                continue
+            seen.add(key)
+            if p.name.lower() == "medal-guest.db":
+                try:
+                    if p.stat().st_size > 0:
+                        guest_candidates.append(p)
+                except OSError:
+                    pass
+            else:
                 candidates.append(p)
 
     _collect(_appdata() / "Medal")
@@ -109,7 +120,8 @@ def find_all_medal_dbs(medal_dir: Path | None = None) -> list[Path]:
         _collect(medal_dir / "Databases")
 
     candidates.sort(key=lambda p: (p.stat().st_size, p.stat().st_mtime), reverse=True)
-    return candidates
+    guest_candidates.sort(key=lambda p: (p.stat().st_size, p.stat().st_mtime), reverse=True)
+    return [*candidates, *guest_candidates]
 
 
 def find_medal_db(medal_dir: Path | None = None) -> Path | None:

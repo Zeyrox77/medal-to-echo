@@ -14,6 +14,7 @@ from .audio import probe_video_info
 from .converter import execute_plans, scan_and_plan
 from .echo_meta import restore_echo_clips_dir, settings_backup_path, update_echo_clips_dir
 from .models import ClipPlan, ConvertOptions
+from .naming import strip_emojis
 from .paths import (
     default_output_dir,
     find_default_medal_dir,
@@ -26,18 +27,20 @@ from .paths import (
 )
 
 # Modern Midnight Dark Palette
-BG = "#0f1218"
-SURFACE = "#171b24"
-SURFACE_ALT = "#1f2533"
-ROW_ALT = "#1a1f2b"
-BORDER = "#262c3d"
+BG = "#0e1117"
+SIDEBAR = "#121620"
+FOOTER = "#131722"
+SURFACE = "#171c28"
+SURFACE_ALT = "#1f2636"
+ROW_ALT = "#1a202e"
+BORDER = "#262e40"
 ACCENT = "#6c8cff"
 ACCENT_HOVER = "#86a1ff"
 CYAN = "#38bdf8"
 SUCCESS = "#4ade80"
 WARNING = "#fbbf24"
 DANGER = "#f87171"
-TEXT = "#e6eaf2"
+TEXT = "#e8ecf4"
 MUTED = "#94a3b8"
 
 
@@ -60,7 +63,6 @@ def _enable_dark_titlebar(root: tk.Tk) -> None:
         root.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
         value = ctypes.c_int(1)
-        # DWMWA_USE_IMMUTABLE_DARK_MODE = 20 (Windows 11 / 20H1+), fallback 19
         res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
             hwnd, 20, ctypes.byref(value), ctypes.sizeof(value)
         )
@@ -73,32 +75,25 @@ def _enable_dark_titlebar(root: tk.Tk) -> None:
 
 
 def _create_app_icon(root: tk.Tk) -> tk.PhotoImage:
-    """Build a crisp 32x32 geometric app icon (play arrow + audio bars) without external files."""
+    """Build a crisp 32x32 geometric app icon (audio waves + play arrow)."""
     size = 32
     img = tk.PhotoImage(width=size, height=size, master=root)
-    bg_hex = "#161b26"
-    border_hex = "#2d3852"
-    img.put(bg_hex, to=(0, 0, size, size))
+    img.put("#161b26", to=(0, 0, size, size))
 
     for x in range(size):
         for y in range(size):
-            # Rounded corner cutout (transparent feel via outer dark tone)
             dx = min(x, size - 1 - x)
             dy = min(y, size - 1 - y)
             if dx + dy < 4:
                 img.put(BG, (x, y))
             elif x == 0 or y == 0 or x == size - 1 or y == size - 1 or dx + dy == 4:
-                img.put(border_hex, (x, y))
+                img.put("#2f3b57", (x, y))
 
-    # Left audio bars (cyan -> accent)
-    bars = [(6, 12, 20, CYAN), (10, 8, 24, ACCENT), (14, 14, 22, CYAN)]
-    for bx, y1, y2, col in bars:
+    for bx, y1, y2, col in ((6, 12, 20, CYAN), (10, 8, 24, ACCENT), (14, 14, 22, CYAN)):
         img.put(col, to=(bx, y1, bx + 2, y2))
 
-    # Right play triangle (accent)
     for y in range(9, 24):
-        dist = abs(y - 16)
-        width = max(0, 8 - dist)
+        width = max(0, 8 - abs(y - 16))
         if width > 0:
             img.put(ACCENT_HOVER, to=(19, y, 19 + width, y + 1))
 
@@ -117,8 +112,8 @@ def _action_label(action: str) -> str:
     return {
         "hardlink": "Hardlink",
         "copy": "Copy",
-        "remux_copy": "Remux (Copy)",
-        "remux_inplace_hardlink": "In-Place + Link",
+        "remux_copy": "Remux",
+        "remux_inplace_hardlink": "In-Place",
         "skip_synced": "Synced",
     }.get(action, action)
 
@@ -129,10 +124,9 @@ def _open_folder(path: Path) -> None:
         os.startfile(str(path))  # type: ignore[attr-defined]
 
 
-def _make_card(parent: tk.Misc, padding: int = 10) -> tk.Frame:
-    """Create a clean 1px bordered dark surface card."""
+def _make_card(parent: tk.Misc, padding: int = 10, bg: str = SURFACE) -> tk.Frame:
     outer = tk.Frame(parent, bg=BORDER, bd=0, highlightthickness=0)
-    inner = tk.Frame(outer, bg=SURFACE, bd=0, padx=padding, pady=padding)
+    inner = tk.Frame(outer, bg=bg, bd=0, padx=padding, pady=padding)
     inner.pack(fill="both", expand=True, padx=1, pady=1)
     outer.inner = inner  # type: ignore[attr-defined]
     return outer
@@ -142,8 +136,7 @@ class MedalConverterApp:
     def __init__(self, root: tk.Tk, auto_scan: bool = True) -> None:
         self.root = root
         self.root.title(f"{__app_name__} v{__version__}")
-        self.root.geometry("1280x850")
-        self.root.minsize(1040, 700)
+        self._apply_responsive_geometry()
         self.root.configure(bg=BG)
 
         self._app_icon = _create_app_icon(self.root)
@@ -176,39 +169,61 @@ class MedalConverterApp:
         self.search_var = tk.StringVar(value="")
         self.filter_var = tk.StringVar(value="All clips")
         self.status_text_var = tk.StringVar(value="Ready.")
+        self.footer_right_var = tk.StringVar(value="No scan yet")
+        self.title_preview_var = tk.StringVar(value="")
+        self.dirty_hint_var = tk.StringVar(value="")
+        self.ff_path_var = tk.StringVar(value="")
+        self.echo_dir_display_var = tk.StringVar(value="")
 
         self.plans: list[ClipPlan] = []
         self.plan_by_iid: dict[str, ClipPlan] = {}
         self.summary: dict = {}
         self.sort_col: str = ""
         self.sort_rev: bool = False
+        self._active_page: str = "clips"
+        self._details_open: bool = True
 
         self._busy = False
         self._cancel_event = threading.Event()
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
 
         self._headings = {
-            "status": ("Action", 120),
-            "game": ("Game", 145),
-            "title": ("New Echo Title", 300),
-            "audio": ("Audio Track Plan", 245),
-            "marks": ("Marks", 58),
-            "size": ("Size", 82),
-            "orig": ("Original Filename", 260),
+            "status": ("Action", 86),
+            "game": ("Game", 122),
+            "title": ("New Echo Title", 240),
+            "audio": ("Audio Tracks", 185),
+            "marks": ("Marks", 52),
+            "size": ("Size", 70),
         }
 
         self._setup_styles()
         self._build_ui()
-        self._update_status_pills()
+        self._show_page("clips")
+        self._update_status_indicators()
+        self._update_title_preview()
         self._draw_disk_meter()
 
         self.search_var.trace_add("write", lambda *_: self._refresh_table())
         self.filter_var.trace_add("write", lambda *_: self._refresh_table())
-        self.mode_var.trace_add("write", lambda *_: self._on_mode_change())
+        self.mode_var.trace_add("write", lambda *_: self._on_setting_changed(mode=True))
+        self.keep_emojis_var.trace_add("write", lambda *_: self._on_setting_changed(preview=True))
+        self.append_date_var.trace_add("write", lambda *_: self._on_setting_changed(preview=True))
+        self.keep_backup_var.trace_add("write", lambda *_: self._on_setting_changed())
+        self.include_unindexed_var.trace_add("write", lambda *_: self._on_setting_changed())
 
         self._poll_queue()
         if auto_scan and self.ffprobe_path and Path(self.medal_dir_var.get()).is_dir():
-            self.root.after(200, self.start_scan)
+            self.root.after(220, self.start_scan)
+
+    def _apply_responsive_geometry(self) -> None:
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w = min(1140, max(880, int(sw * 0.76)))
+        h = min(700, max(580, int(sh * 0.76)))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - 12)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(840, 540)
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -217,29 +232,11 @@ class MedalConverterApp:
         except tk.TclError:
             pass
 
-        style.configure(
-            ".",
-            background=BG,
-            foreground=TEXT,
-            fieldbackground=SURFACE,
-            borderwidth=0,
-            font=("Segoe UI", 9),
-        )
+        style.configure(".", background=BG, foreground=TEXT, fieldbackground=SURFACE, borderwidth=0, font=("Segoe UI", 9))
         style.configure("TFrame", background=BG)
-        style.configure("Card.TFrame", background=SURFACE)
         style.configure("TLabel", background=BG, foreground=TEXT)
         style.configure("Card.TLabel", background=SURFACE, foreground=TEXT)
         style.configure("Muted.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 8))
-        style.configure("Title.TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 16, "bold"))
-        style.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 9))
-
-        style.configure(
-            "Pill.TLabel",
-            background=SURFACE_ALT,
-            foreground=TEXT,
-            padding=(9, 4),
-            font=("Segoe UI", 8, "bold"),
-        )
 
         style.configure(
             "TEntry",
@@ -249,7 +246,7 @@ class MedalConverterApp:
             bordercolor=BORDER,
             lightcolor=BORDER,
             darkcolor=BORDER,
-            padding=5,
+            padding=4,
         )
         style.configure(
             "TSpinbox",
@@ -299,62 +296,56 @@ class MedalConverterApp:
             background=SURFACE_ALT,
             foreground=TEXT,
             bordercolor=BORDER,
-            padding=(11, 6),
+            padding=(10, 5),
             font=("Segoe UI", 9),
         )
-        style.map(
-            "TButton",
-            background=[("active", "#2a3246"), ("disabled", SURFACE)],
-            foreground=[("disabled", "#5c667a")],
+        style.map("TButton", background=[("active", "#2a3349"), ("disabled", SURFACE)], foreground=[("disabled", "#566075")])
+
+        style.configure(
+            "Small.TButton",
+            background=SURFACE_ALT,
+            foreground=TEXT,
+            bordercolor=BORDER,
+            padding=(7, 3),
+            font=("Segoe UI", 8),
         )
+        style.map("Small.TButton", background=[("active", "#2a3349"), ("disabled", SURFACE)], foreground=[("disabled", "#566075")])
 
         style.configure(
             "Primary.TButton",
             background=ACCENT,
             foreground="#0b0e14",
-            padding=(14, 6),
+            padding=(12, 5),
             font=("Segoe UI", 9, "bold"),
         )
-        style.map(
-            "Primary.TButton",
-            background=[("active", ACCENT_HOVER), ("disabled", "#2c3654")],
-            foreground=[("disabled", MUTED)],
-        )
+        style.map("Primary.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#2c3654")], foreground=[("disabled", MUTED)])
 
         style.configure(
             "Outline.TButton",
-            background=SURFACE,
+            background=FOOTER,
             foreground=CYAN,
             bordercolor=CYAN,
-            padding=(11, 6),
+            padding=(10, 5),
             font=("Segoe UI", 9, "bold"),
         )
-        style.map(
-            "Outline.TButton",
-            background=[("active", "#1c2d3d"), ("disabled", SURFACE)],
-            foreground=[("disabled", "#5c667a")],
-        )
+        style.map("Outline.TButton", background=[("active", "#1b2e40"), ("disabled", FOOTER)], foreground=[("disabled", "#566075")])
 
         style.configure(
             "Danger.TButton",
             background="#3a1d24",
             foreground=DANGER,
-            bordercolor="#5c2833",
-            padding=(10, 6),
+            bordercolor="#5e2a36",
+            padding=(9, 5),
             font=("Segoe UI", 9),
         )
-        style.map(
-            "Danger.TButton",
-            background=[("active", "#4f2530"), ("disabled", SURFACE)],
-            foreground=[("disabled", "#5c667a")],
-        )
+        style.map("Danger.TButton", background=[("active", "#4f2530"), ("disabled", FOOTER)], foreground=[("disabled", "#566075")])
 
         style.configure(
             "Treeview",
             background=SURFACE,
             fieldbackground=SURFACE,
             foreground=TEXT,
-            rowheight=25,
+            rowheight=24,
             borderwidth=0,
             font=("Segoe UI", 9),
         )
@@ -364,131 +355,206 @@ class MedalConverterApp:
             foreground=TEXT,
             font=("Segoe UI", 9, "bold"),
             relief="flat",
-            padding=(7, 6),
+            padding=(6, 5),
         )
-        style.map("Treeview", background=[("selected", "#2d3f73")], foreground=[("selected", "#ffffff")])
-        style.map("Treeview.Heading", background=[("active", "#2b3348")])
+        style.map("Treeview", background=[("selected", "#2e4175")], foreground=[("selected", "#ffffff")])
+        style.map("Treeview.Heading", background=[("active", "#2a3349")])
 
-        style.configure("TNotebook", background=SURFACE, borderwidth=0, tabmargins=(2, 2, 0, 0))
-        style.configure("TNotebook.Tab", background=SURFACE_ALT, foreground=MUTED, padding=(14, 6), font=("Segoe UI", 9))
-        style.map("TNotebook.Tab", background=[("selected", SURFACE)], foreground=[("selected", TEXT)])
-
-        style.configure(
-            "TScrollbar",
-            background=SURFACE_ALT,
-            troughcolor=SURFACE,
-            bordercolor=SURFACE,
-            arrowcolor=MUTED,
-        )
-        style.configure(
-            "Accent.Horizontal.TProgressbar",
-            troughcolor=SURFACE_ALT,
-            background=ACCENT,
-            borderwidth=0,
-            thickness=8,
-        )
+        style.configure("TScrollbar", background=SURFACE_ALT, troughcolor=SURFACE, bordercolor=SURFACE, arrowcolor=MUTED)
+        style.configure("Accent.Horizontal.TProgressbar", troughcolor=SURFACE_ALT, background=ACCENT, borderwidth=0, thickness=6)
 
     def _build_ui(self) -> None:
-        # Top header
-        top = ttk.Frame(self.root)
-        top.pack(fill="x", padx=16, pady=(14, 8))
+        # 1. TOP HEADER (packed FIRST so it never gets pushed out)
+        header = tk.Frame(self.root, bg=SIDEBAR, height=48)
+        header.pack(side="top", fill="x")
+        header.pack_propagate(False)
 
-        left_top = ttk.Frame(top)
-        left_top.pack(side="left", fill="x", expand=True)
-        ttk.Label(left_top, text="Medal → Echo", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            left_top,
-            text="Losslessly migrate Medal.tv clips, auto-clip titles, multi-track audio & event bookmarks to Echo.",
-            style="Sub.TLabel",
-        ).pack(anchor="w", pady=(1, 0))
+        header_inner = tk.Frame(header, bg=SIDEBAR, padx=14)
+        header_inner.pack(fill="both", expand=True)
 
-        pills = ttk.Frame(top)
-        pills.pack(side="right", anchor="ne")
-        self.pill_db = ttk.Label(pills, text="DB: …", style="Pill.TLabel")
-        self.pill_db.pack(side="left", padx=3)
-        self.pill_ff = ttk.Label(pills, text="FFmpeg: …", style="Pill.TLabel")
-        self.pill_ff.pack(side="left", padx=3)
-        self.btn_locate_ff = ttk.Button(pills, text="Locate FFmpeg…", command=self._locate_ffmpeg)
-        self.pill_echo = ttk.Label(pills, text="Echo: …", style="Pill.TLabel")
-        self.pill_echo.pack(side="left", padx=3)
+        tk.Label(header_inner, text="Medal → Echo", bg=SIDEBAR, fg=TEXT, font=("Segoe UI", 14, "bold")).pack(side="left")
+        tk.Label(
+            header_inner,
+            text=f"v{__version__}  ·  Lossless Clip Migrator",
+            bg=SIDEBAR,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(3, 0))
 
-        # Configuration card
-        cfg_outer = _make_card(self.root, padding=12)
-        cfg_outer.pack(fill="x", padx=16, pady=(0, 8))
-        cfg = cfg_outer.inner  # type: ignore[attr-defined]
+        self.hdr_dirty_lbl = tk.Label(header_inner, textvariable=self.dirty_hint_var, bg=SIDEBAR, fg=WARNING, font=("Segoe UI", 8, "bold"))
+        self.hdr_dirty_lbl.pack(side="right")
 
-        path_grid = tk.Frame(cfg, bg=SURFACE)
-        path_grid.pack(fill="x")
-        path_grid.columnconfigure(1, weight=1)
+        tk.Frame(self.root, bg=BORDER, height=1).pack(side="top", fill="x")
 
-        self._add_path_row(
-            path_grid, 0, "Medal Clips Folder:", self.medal_dir_var, self._browse_medal_dir,
-            extra_btn=("Auto-Detect", self._auto_detect_paths),
-        )
-        self._add_path_row(path_grid, 1, "Medal Database (Read-Only):", self.medal_db_var, self._browse_medal_db)
-        self._add_path_row(path_grid, 2, "Echo Output Folder:", self.output_dir_var, self._browse_output_dir)
+        # 2. BOTTOM PINNED FOOTER BAR (packed SECOND — ALWAYS 100% VISIBLE even at 840x540!)
+        footer_border = tk.Frame(self.root, bg=BORDER, height=1)
+        footer_border.pack(side="bottom", fill="x")
 
-        tk.Frame(cfg, height=1, bg=BORDER).pack(fill="x", pady=9)
+        footer = tk.Frame(self.root, bg=FOOTER, padx=12, pady=7)
+        footer.pack(side="bottom", fill="x")
+        self.footer_frame = footer
 
-        opt_row = tk.Frame(cfg, bg=SURFACE)
-        opt_row.pack(fill="x")
+        prog_row = tk.Frame(footer, bg=FOOTER)
+        prog_row.pack(fill="x", pady=(0, 6))
+        self.progress = ttk.Progressbar(prog_row, style="Accent.Horizontal.TProgressbar", mode="determinate")
+        self.progress.pack(fill="x", pady=(0, 3))
 
-        mode_frame = tk.Frame(opt_row, bg=SURFACE)
-        mode_frame.pack(side="left", anchor="nw", padx=(0, 26))
-        ttk.Label(mode_frame, text="Migration Mode", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 2))
-        ttk.Radiobutton(
-            mode_frame,
-            text="Safe / Read-Only (Recommended) — Medal folder is never modified",
-            variable=self.mode_var,
-            value="safe",
-        ).pack(anchor="w", pady=1)
-        ttk.Radiobutton(
-            mode_frame,
-            text="Space-Saver / In-Place + Hardlink — ~0 GB extra space",
-            variable=self.mode_var,
-            value="inplace",
-        ).pack(anchor="w", pady=1)
-        self.chk_backup = ttk.Checkbutton(
-            mode_frame,
-            text="Keep .medal_bak backup copies before replacing originals",
-            variable=self.keep_backup_var,
-        )
-        self.chk_backup.pack(anchor="w", padx=(22, 0))
-        self.chk_backup.configure(state="disabled")
+        status_row = tk.Frame(prog_row, bg=FOOTER)
+        status_row.pack(fill="x")
+        tk.Label(status_row, textvariable=self.status_text_var, bg=FOOTER, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Label(status_row, textvariable=self.footer_right_var, bg=FOOTER, fg=TEXT, font=("Segoe UI", 8, "bold"), anchor="e").pack(side="right")
 
-        flags_frame = tk.Frame(opt_row, bg=SURFACE)
-        flags_frame.pack(side="left", anchor="nw", fill="x", expand=True)
-        ttk.Label(flags_frame, text="Options", style="Card.TLabel", font=("Segoe UI", 9, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 2)
-        )
-        ttk.Checkbutton(flags_frame, text="Keep emojis in titles (♠️Ace, 👊3K)", variable=self.keep_emojis_var).grid(row=1, column=0, sticky="w", padx=(0, 16), pady=1)
-        ttk.Checkbutton(flags_frame, text="Append date to custom titles", variable=self.append_date_var).grid(row=1, column=1, sticky="w", padx=(0, 16), pady=1)
-        ttk.Checkbutton(flags_frame, text="Include unindexed video files", variable=self.include_unindexed_var).grid(row=1, column=2, sticky="w", pady=1)
-        ttk.Checkbutton(flags_frame, text="Export event bookmarks (.marks.json)", variable=self.write_marks_var).grid(row=2, column=0, sticky="w", padx=(0, 16), pady=1)
-        ttk.Checkbutton(flags_frame, text="Export tags, collections & favorites", variable=self.write_meta_var).grid(row=2, column=1, sticky="w", padx=(0, 16), pady=1)
+        btn_row = tk.Frame(footer, bg=FOOTER)
+        btn_row.pack(fill="x")
+        self.btn_row = btn_row
 
-        worker_frame = tk.Frame(flags_frame, bg=SURFACE)
-        worker_frame.grid(row=2, column=2, sticky="w", pady=1)
-        ttk.Label(worker_frame, text="Workers:", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        ttk.Spinbox(worker_frame, from_=1, to=4, width=4, textvariable=self.workers_var).pack(side="left")
+        left_btns = tk.Frame(btn_row, bg=FOOTER)
+        left_btns.pack(side="left")
 
-        # Disk space capacity meter
-        meter_row = tk.Frame(cfg, bg=SURFACE)
-        meter_row.pack(fill="x", pady=(9, 0))
-        self.disk_label = ttk.Label(meter_row, text="Disk Space: run a scan to estimate required space.", style="Muted.TLabel")
-        self.disk_label.pack(anchor="w", pady=(0, 3))
-        self.disk_canvas = tk.Canvas(meter_row, height=7, bg=SURFACE_ALT, highlightthickness=0, bd=0)
-        self.disk_canvas.pack(fill="x")
+        self.btn_scan = ttk.Button(left_btns, text="Scan", command=self.start_scan)
+        self.btn_scan.pack(side="left", padx=(0, 5))
+
+        self.btn_test = ttk.Button(left_btns, text="Test 1 Clip", style="Outline.TButton", command=self.start_test_one)
+        self.btn_test.pack(side="left", padx=(0, 5))
+
+        self.btn_convert = ttk.Button(left_btns, text="Convert All", style="Primary.TButton", command=self.start_convert_all)
+        self.btn_convert.pack(side="left", padx=(0, 5))
+
+        self.btn_cancel = ttk.Button(left_btns, text="Cancel", style="Danger.TButton", command=self.cancel_work, state="disabled")
+        self.btn_cancel.pack(side="left")
+
+        right_btns = tk.Frame(btn_row, bg=FOOTER)
+        right_btns.pack(side="right")
+
+        self.btn_echo_switch = ttk.Button(right_btns, text="Switch Echo", command=self._switch_echo_dir)
+        self.btn_echo_switch.pack(side="left", padx=(0, 5))
+
+        self.btn_open_out = ttk.Button(right_btns, text="Open Folder", command=self._open_output_dir)
+        self.btn_open_out.pack(side="left")
+
+        # 3. MAIN BODY (packed LAST so it flexibly absorbs all remaining height)
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(side="top", fill="both", expand=True)
+
+        # Left Navigation Sidebar
+        sidebar = tk.Frame(body, bg=SIDEBAR, width=184)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
+
+        nav_holder = tk.Frame(sidebar, bg=SIDEBAR, pady=10)
+        nav_holder.pack(fill="x")
+
+        self._nav_items: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
+        for key, label in (
+            ("clips", "Clips & Migrate"),
+            ("settings", "Settings & Paths"),
+            ("log", "Log & Guide"),
+        ):
+            row = tk.Frame(nav_holder, bg=SIDEBAR, cursor="hand2", height=36)
+            row.pack(fill="x", padx=8, pady=2)
+            row.pack_propagate(False)
+            indicator = tk.Frame(row, bg=SIDEBAR, width=3)
+            indicator.pack(side="left", fill="y")
+            lbl = tk.Label(row, text=label, bg=SIDEBAR, fg=MUTED, font=("Segoe UI", 9, "bold"), anchor="w", padx=11)
+            lbl.pack(side="left", fill="both", expand=True)
+            for widget in (row, indicator, lbl):
+                widget.bind("<Button-1>", lambda _e, k=key: self._show_page(k))
+            self._nav_items[key] = (row, indicator, lbl)
+
+        # Bottom System Status Card in Sidebar
+        status_card = _make_card(sidebar, padding=9, bg=SURFACE)
+        status_card.pack(side="bottom", fill="x", padx=10, pady=10)
+        sc = status_card.inner  # type: ignore[attr-defined]
+        tk.Label(sc, text="SYSTEM STATUS", bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x", pady=(0, 5))
+
+        self.dot_db, self.lbl_db = self._add_status_line(sc, "Medal DB")
+        self.dot_ff, self.lbl_ff = self._add_status_line(sc, "FFmpeg")
+        self.btn_locate_ff_side = ttk.Button(sc, text="Locate FFmpeg…", style="Small.TButton", command=self._locate_ffmpeg)
+        self.dot_echo, self.lbl_echo = self._add_status_line(sc, "Echo")
+
+        # Content Page Container
+        self.content = tk.Frame(body, bg=BG)
+        self.content.pack(side="left", fill="both", expand=True)
+
+        self.pages: dict[str, tk.Frame] = {
+            "clips": self._build_clips_page(self.content),
+            "settings": self._build_settings_page(self.content),
+            "log": self._build_log_page(self.content),
+        }
+
+    def _add_status_line(self, parent: tk.Frame, name: str) -> tuple[tk.Label, tk.Label]:
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=1)
+        dot = tk.Label(row, text="●", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8))
+        dot.pack(side="left")
+        tk.Label(row, text=name, bg=SURFACE, fg=TEXT, font=("Segoe UI", 8), anchor="w").pack(side="left", padx=(4, 0))
+        val = tk.Label(row, text="…", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8, "bold"), anchor="e")
+        val.pack(side="right")
+        return dot, val
+
+    def _show_page(self, key: str) -> None:
+        self._active_page = key
+        for k, frame in self.pages.items():
+            if k == key:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        for k, (row, indicator, lbl) in self._nav_items.items():
+            if k == key:
+                row.configure(bg=SURFACE_ALT)
+                indicator.configure(bg=ACCENT)
+                lbl.configure(bg=SURFACE_ALT, fg=TEXT)
+            else:
+                row.configure(bg=SIDEBAR)
+                indicator.configure(bg=SIDEBAR)
+                lbl.configure(bg=SIDEBAR, fg=MUTED)
+
+    def _build_clips_page(self, parent: tk.Frame) -> tk.Frame:
+        page = tk.Frame(parent, bg=BG, padx=12, pady=10)
+
+        # 4 Compact Stat Cards
+        stats_row = tk.Frame(page, bg=BG)
+        stats_row.pack(fill="x", pady=(0, 8))
+        for i in range(4):
+            stats_row.columnconfigure(i, weight=1, uniform="stat")
+
+        self.stat_total_val, self.stat_total_sub = self._make_stat_card(stats_row, 0, "CLIPS FOUND", "—", "Run scan to inspect", TEXT)
+        self.stat_remux_val, self.stat_remux_sub = self._make_stat_card(stats_row, 1, "7-TRACK REMUX", "—", "Game · Voice · Mic", WARNING)
+        self.stat_link_val, self.stat_link_sub = self._make_stat_card(stats_row, 2, "HARDLINKS", "—", "0 GB extra space", SUCCESS)
+
+        space_outer = _make_card(stats_row, padding=8)
+        space_outer.grid(row=0, column=3, sticky="nsew", padx=(4, 0))
+        sp = space_outer.inner  # type: ignore[attr-defined]
+        tk.Label(sp, text="DISK SPACE", bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+        self.stat_space_val = tk.Label(sp, text="—", bg=SURFACE, fg=CYAN, font=("Segoe UI", 12, "bold"), anchor="w")
+        self.stat_space_val.pack(fill="x", pady=(1, 1))
+        self.stat_space_sub = tk.Label(sp, text="Free: —", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w")
+        self.stat_space_sub.pack(fill="x")
+        self.disk_canvas = tk.Canvas(sp, height=4, bg=SURFACE_ALT, highlightthickness=0, bd=0)
+        self.disk_canvas.pack(fill="x", pady=(3, 0))
         self.disk_canvas.bind("<Configure>", lambda _e: self._draw_disk_meter())
 
-        # Search, filter & summary bar
-        bar = ttk.Frame(self.root)
-        bar.pack(fill="x", padx=16, pady=(2, 5))
+        # Quick Mode Strip
+        mode_outer = _make_card(page, padding=6)
+        mode_outer.pack(fill="x", pady=(0, 7))
+        ms = mode_outer.inner  # type: ignore[attr-defined]
 
-        ttk.Label(bar, text="Search:").pack(side="left", padx=(0, 6))
-        ttk.Entry(bar, textvariable=self.search_var, width=28).pack(side="left", padx=(0, 12))
+        tk.Label(ms, text="Mode:", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(2, 6))
+        ttk.Radiobutton(ms, text="Safe (Medal untouched)", variable=self.mode_var, value="safe").pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(ms, text="Space-Saver (~0 GB extra)", variable=self.mode_var, value="inplace").pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(ms, text="Keep emojis", variable=self.keep_emojis_var).pack(side="left")
 
-        ttk.Label(bar, text="Filter:").pack(side="left", padx=(0, 6))
+        link = tk.Label(ms, text="Paths & Options →", bg=SURFACE, fg=CYAN, font=("Segoe UI", 8, "bold"), cursor="hand2")
+        link.pack(side="right", padx=(6, 2))
+        link.bind("<Button-1>", lambda _e: self._show_page("settings"))
+
+        # Search & Filter Row
+        bar = tk.Frame(page, bg=BG)
+        bar.pack(fill="x", pady=(0, 6))
+        tk.Label(bar, text="Search:", bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(0, 5))
+        ttk.Entry(bar, textvariable=self.search_var, width=24).pack(side="left", padx=(0, 10))
+        tk.Label(bar, text="Filter:", bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(0, 5))
         ttk.Combobox(
             bar,
             textvariable=self.filter_var,
@@ -502,25 +568,73 @@ class MedalConverterApp:
                 "With warnings",
             ],
             state="readonly",
-            width=19,
-        ).pack(side="left", padx=(0, 14))
+            width=16,
+        ).pack(side="left", padx=(0, 10))
+        self.summary_lbl = tk.Label(bar, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="e")
+        self.summary_lbl.pack(side="right", fill="x", expand=True)
 
-        self.summary_lbl = ttk.Label(bar, text="No scan completed yet.", style="Sub.TLabel")
-        self.summary_lbl.pack(side="left", fill="x", expand=True)
+        # Collapsible Details Drawer (packed BOTTOM inside page before table so table always fills cleanly)
+        drawer_outer = _make_card(page, padding=6)
+        drawer_outer.pack(side="bottom", fill="x", pady=(6, 0))
+        self.drawer_inner = drawer_outer.inner  # type: ignore[attr-defined]
 
-        # Split pane (preview table + inspector/log/guide notebook)
-        paned = ttk.PanedWindow(self.root, orient="vertical")
-        paned.pack(fill="both", expand=True, padx=16, pady=2)
+        drawer_hdr = tk.Frame(self.drawer_inner, bg=SURFACE)
+        drawer_hdr.pack(fill="x")
+        self.drawer_toggle = tk.Label(
+            drawer_hdr,
+            text="▾ Selected Clip Details",
+            bg=SURFACE,
+            fg=TEXT,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.drawer_toggle.pack(side="left")
+        self.drawer_toggle.bind("<Button-1>", lambda _e: self._toggle_details())
+        self.drawer_hint = tk.Label(
+            drawer_hdr,
+            text="Click a clip above to inspect paths, tracks & bookmarks",
+            bg=SURFACE,
+            fg=MUTED,
+            font=("Segoe UI", 8),
+        )
+        self.drawer_hint.pack(side="right")
 
-        table_outer = _make_card(paned, padding=0)
-        paned.add(table_outer, weight=3)
-        table_card = table_outer.inner  # type: ignore[attr-defined]
+        self.detail_body = tk.Frame(self.drawer_inner, bg=SURFACE)
+        self.detail_body.pack(fill="x", pady=(4, 0))
+        self.detail_text = tk.Text(
+            self.detail_body,
+            height=5,
+            bg=SURFACE_ALT,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            font=("Consolas", 8),
+            wrap="word",
+            padx=8,
+            pady=5,
+        )
+        d_scroll = ttk.Scrollbar(self.detail_body, orient="vertical", command=self.detail_text.yview)
+        self.detail_text.configure(yscrollcommand=d_scroll.set, state="disabled")
+        self.detail_text.pack(side="left", fill="both", expand=True)
+        d_scroll.pack(side="right", fill="y")
+
+        # Preview Table (fills remaining height cleanly!)
+        table_outer = _make_card(page, padding=0)
+        table_outer.pack(fill="both", expand=True)
+        tc = table_outer.inner  # type: ignore[attr-defined]
 
         cols = tuple(self._headings.keys())
-        self.tree = ttk.Treeview(table_card, columns=cols, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(tc, columns=cols, show="headings", selectmode="extended")
         for col, (label, width) in self._headings.items():
             self.tree.heading(col, text=label, command=lambda c=col: self._sort_by(c))
-            self.tree.column(col, width=width, minwidth=50, anchor="e" if col in ("marks", "size") else "w")
+            stretch = col in ("title", "audio")
+            self.tree.column(
+                col,
+                width=width,
+                minwidth=48,
+                stretch=stretch,
+                anchor="e" if col in ("marks", "size") else "w",
+            )
 
         self.tree.tag_configure("remux_even", background=SURFACE, foreground=WARNING)
         self.tree.tag_configure("remux_odd", background=ROW_ALT, foreground=WARNING)
@@ -531,18 +645,13 @@ class MedalConverterApp:
         self.tree.tag_configure("warn_even", background=SURFACE, foreground=DANGER)
         self.tree.tag_configure("warn_odd", background=ROW_ALT, foreground=DANGER)
 
-        vsb = ttk.Scrollbar(table_card, orient="vertical", command=self.tree.yview)
-        hsb = ttk.Scrollbar(table_card, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
-        table_card.rowconfigure(0, weight=1)
-        table_card.columnconfigure(0, weight=1)
+        vsb = ttk.Scrollbar(tc, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select_clip)
         self.tree.bind("<Button-3>", self._show_context_menu)
 
-        # Context menu
         self.ctx_menu = tk.Menu(
             self.root,
             tearoff=0,
@@ -553,125 +662,211 @@ class MedalConverterApp:
             bd=1,
             relief="solid",
         )
-        self.ctx_menu.add_command(label="Test Selected Clip (1 Clip)", command=self.start_test_one)
+        self.ctx_menu.add_command(label="Test Selected Clip", command=self.start_test_one)
         self.ctx_menu.add_separator()
         self.ctx_menu.add_command(label="Open Source Folder", command=self._open_selected_source_folder)
         self.ctx_menu.add_command(label="Open Output Folder", command=self._open_output_dir)
 
-        # Bottom notebook
-        bottom_outer = _make_card(paned, padding=0)
-        paned.add(bottom_outer, weight=2)
-        bottom_card = bottom_outer.inner  # type: ignore[attr-defined]
+        return page
 
-        nb = ttk.Notebook(bottom_card)
-        nb.pack(fill="both", expand=True)
+    def _make_stat_card(
+        self,
+        parent: tk.Frame,
+        col: int,
+        title: str,
+        val: str,
+        sub: str,
+        color: str,
+    ) -> tuple[tk.Label, tk.Label]:
+        outer = _make_card(parent, padding=8)
+        padx = (0, 4) if col == 0 else ((4, 0) if col == 3 else (4, 4))
+        outer.grid(row=0, column=col, sticky="nsew", padx=padx)
+        inner = outer.inner  # type: ignore[attr-defined]
+        tk.Label(inner, text=title, bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+        v_lbl = tk.Label(inner, text=val, bg=SURFACE, fg=color, font=("Segoe UI", 12, "bold"), anchor="w")
+        v_lbl.pack(fill="x", pady=(1, 1))
+        s_lbl = tk.Label(inner, text=sub, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w")
+        s_lbl.pack(fill="x")
+        return v_lbl, s_lbl
 
-        detail_tab = tk.Frame(nb, bg=SURFACE, padx=8, pady=6)
-        log_tab = tk.Frame(nb, bg=SURFACE, padx=8, pady=6)
-        guide_tab = tk.Frame(nb, bg=SURFACE, padx=12, pady=10)
-        nb.add(detail_tab, text="Clip Inspector")
-        nb.add(log_tab, text="Activity Log")
-        nb.add(guide_tab, text="Quick Guide")
+    def _toggle_details(self) -> None:
+        self._details_open = not self._details_open
+        if self._details_open:
+            self.detail_body.pack(fill="x", pady=(4, 0))
+            self.drawer_toggle.configure(text="▾ Selected Clip Details")
+        else:
+            self.detail_body.pack_forget()
+            self.drawer_toggle.configure(text="▸ Selected Clip Details")
 
-        self.detail_text = tk.Text(
-            detail_tab,
-            height=9,
-            bg=SURFACE_ALT,
-            fg=TEXT,
-            insertbackground=TEXT,
-            relief="flat",
-            font=("Consolas", 9),
-            wrap="word",
-            padx=8,
-            pady=6,
+    def _build_settings_page(self, parent: tk.Frame) -> tk.Frame:
+        page = tk.Frame(parent, bg=BG)
+
+        canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
+        vsb = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = tk.Frame(canvas, bg=BG, padx=14, pady=12)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _on_wheel(e: tk.Event) -> None:
+            if self._active_page == "settings":
+                canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+
+        canvas.bind_all("<MouseWheel>", _on_wheel, add="+")
+
+        # Card 1: Folders & Tools
+        c1 = _make_card(inner, padding=12)
+        c1.pack(fill="x", pady=(0, 10))
+        f1 = c1.inner  # type: ignore[attr-defined]
+        tk.Label(f1, text="Folders & Tools", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 8))
+
+        grid1 = tk.Frame(f1, bg=SURFACE)
+        grid1.pack(fill="x")
+        grid1.columnconfigure(1, weight=1)
+        self._add_path_row(grid1, 0, "Medal Clips Folder:", self.medal_dir_var, self._browse_medal_dir, ("Auto-Detect", self._auto_detect_paths))
+        self._add_path_row(grid1, 1, "Medal DB (Read-Only):", self.medal_db_var, self._browse_medal_db)
+        self._add_path_row(grid1, 2, "Echo Output Folder:", self.output_dir_var, self._browse_output_dir)
+
+        ttk.Label(grid1, text="FFmpeg / FFprobe:", style="Card.TLabel", width=21).grid(row=3, column=0, sticky="w", pady=(6, 2))
+        ttk.Entry(grid1, textvariable=self.ff_path_var, state="readonly").grid(row=3, column=1, sticky="ew", padx=(4, 6), pady=(6, 2))
+        ttk.Button(grid1, text="Locate…", command=self._locate_ffmpeg).grid(row=3, column=2, pady=(6, 2))
+
+        # Card 2: Migration Mode
+        c2 = _make_card(inner, padding=12)
+        c2.pack(fill="x", pady=(0, 10))
+        f2 = c2.inner  # type: ignore[attr-defined]
+        tk.Label(f2, text="Migration Mode", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
+
+        ttk.Radiobutton(
+            f2,
+            text="Safe / Read-Only (Recommended)",
+            variable=self.mode_var,
+            value="safe",
+        ).pack(anchor="w")
+        tk.Label(
+            f2,
+            text="Your original Medal folder is never modified. 1-track and compliant 3-track clips use NTFS hardlinks (0 GB extra); 4/5-track clips are remuxed losslessly into the Echo output folder.",
+            bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=680, justify="left", anchor="w",
+        ).pack(fill="x", padx=(22, 0), pady=(0, 8))
+
+        ttk.Radiobutton(
+            f2,
+            text="Space-Saver / In-Place + Hardlink (~0 GB extra space)",
+            variable=self.mode_var,
+            value="inplace",
+        ).pack(anchor="w")
+        tk.Label(
+            f2,
+            text="Atomically remuxes 4/5-track Medal MP4s in-place (close Medal & Echo first) and hardlinks every clip into the Echo output folder.",
+            bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=680, justify="left", anchor="w",
+        ).pack(fill="x", padx=(22, 0), pady=(0, 4))
+
+        self.chk_backup = ttk.Checkbutton(
+            f2,
+            text="Keep .medal_bak backups of original MP4s before replacing (uses extra disk space)",
+            variable=self.keep_backup_var,
         )
-        d_scroll = ttk.Scrollbar(detail_tab, orient="vertical", command=self.detail_text.yview)
-        self.detail_text.configure(yscrollcommand=d_scroll.set, state="disabled")
-        self.detail_text.pack(side="left", fill="both", expand=True)
-        d_scroll.pack(side="right", fill="y")
+        self.chk_backup.pack(anchor="w", padx=(22, 0))
+        self.chk_backup.configure(state="disabled")
 
-        log_top = tk.Frame(log_tab, bg=SURFACE)
-        log_top.pack(fill="x", pady=(0, 4))
-        ttk.Button(log_top, text="Clear Log", command=self._clear_log).pack(side="right")
+        # Card 3: Naming, Metadata & Performance
+        c3 = _make_card(inner, padding=12)
+        c3.pack(fill="x", pady=(0, 10))
+        f3 = c3.inner  # type: ignore[attr-defined]
+        tk.Label(f3, text="Naming, Metadata & Performance", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
 
-        log_body = tk.Frame(log_tab, bg=SURFACE)
-        log_body.pack(fill="both", expand=True)
+        opts = tk.Frame(f3, bg=SURFACE)
+        opts.pack(fill="x")
+        ttk.Checkbutton(opts, text="Keep emojis in auto-clip titles (♠️Ace, 👊3K)", variable=self.keep_emojis_var).grid(row=0, column=0, sticky="w", padx=(0, 20), pady=2)
+        ttk.Checkbutton(opts, text="Append date to custom titles (recommended)", variable=self.append_date_var).grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(opts, text="Export event bookmarks (.marks.json / .deaths.json)", variable=self.write_marks_var).grid(row=1, column=0, sticky="w", padx=(0, 20), pady=2)
+        ttk.Checkbutton(opts, text="Export tags, collections & favorites", variable=self.write_meta_var).grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(opts, text="Include video files not indexed in Medal DB", variable=self.include_unindexed_var).grid(row=2, column=0, sticky="w", padx=(0, 20), pady=2)
+
+        w_row = tk.Frame(opts, bg=SURFACE)
+        w_row.grid(row=2, column=1, sticky="w", pady=2)
+        tk.Label(w_row, text="Parallel workers:", bg=SURFACE, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        ttk.Spinbox(w_row, from_=1, to=4, width=4, textvariable=self.workers_var).pack(side="left")
+
+        preview_box = tk.Frame(f3, bg=SURFACE_ALT, padx=10, pady=6)
+        preview_box.pack(fill="x", pady=(8, 0))
+        tk.Label(preview_box, text="Filename preview:", bg=SURFACE_ALT, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(0, 8))
+        tk.Label(preview_box, textvariable=self.title_preview_var, bg=SURFACE_ALT, fg=CYAN, font=("Consolas", 9, "bold")).pack(side="left")
+
+        # Card 4: Echo Integration
+        c4 = _make_card(inner, padding=12)
+        c4.pack(fill="x", pady=(0, 4))
+        f4 = c4.inner  # type: ignore[attr-defined]
+        tk.Label(f4, text="Echo Integration", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+        tk.Label(f4, textvariable=self.echo_dir_display_var, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(0, 8))
+
+        eb = tk.Frame(f4, bg=SURFACE)
+        eb.pack(fill="x")
+        ttk.Button(eb, text="Switch Echo Folder to Output", style="Primary.TButton", command=self._switch_echo_dir).pack(side="left", padx=(0, 8))
+        self.btn_echo_restore = ttk.Button(eb, text="Restore Original Echo Folder", command=self._restore_echo_dir)
+        self.btn_echo_restore.pack(side="left")
+
+        return page
+
+    def _build_log_page(self, parent: tk.Frame) -> tk.Frame:
+        page = tk.Frame(parent, bg=BG, padx=12, pady=10)
+
+        # 4-Step Visual Quick Guide
+        steps_row = tk.Frame(page, bg=BG)
+        steps_row.pack(fill="x", pady=(0, 10))
+        for i in range(4):
+            steps_row.columnconfigure(i, weight=1, uniform="step")
+
+        guide_steps = [
+            ("1. Scan", "Reads your Medal DB strictly read-only and maps titles, tracks & bookmarks."),
+            ("2. Test 1 Clip", "Converts one clip and verifies all 7 Echo audio handler tags via ffprobe."),
+            ("3. Convert All", "Hardlinks 1/3-track clips & losslessly remuxes 4/5-track clips (-c:v copy)."),
+            ("4. Press U in Echo", "Open a clip in Echo's Editor and press U to view separate Game/Voice/Mic tracks."),
+        ]
+        for idx, (title, desc) in enumerate(guide_steps):
+            outer = _make_card(steps_row, padding=8)
+            padx = (0, 4) if idx == 0 else ((4, 0) if idx == 3 else (4, 4))
+            outer.grid(row=0, column=idx, sticky="nsew", padx=padx)
+            sc = outer.inner  # type: ignore[attr-defined]
+            tk.Label(sc, text=title, bg=SURFACE, fg=CYAN, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
+            tk.Label(sc, text=desc, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=190, justify="left", anchor="w").pack(fill="x", pady=(2, 0))
+
+        # Activity Log Card
+        log_outer = _make_card(page, padding=10)
+        log_outer.pack(fill="both", expand=True)
+        lf = log_outer.inner  # type: ignore[attr-defined]
+
+        log_hdr = tk.Frame(lf, bg=SURFACE)
+        log_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(log_hdr, text="Activity Log", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Button(log_hdr, text="Clear Log", style="Small.TButton", command=self._clear_log).pack(side="right")
+        ttk.Button(log_hdr, text="Copy Log", style="Small.TButton", command=self._copy_log).pack(side="right", padx=(0, 6))
+
+        body = tk.Frame(lf, bg=SURFACE)
+        body.pack(fill="both", expand=True)
         self.log_text = tk.Text(
-            log_body,
-            height=8,
+            body,
+            height=10,
             bg=SURFACE_ALT,
             fg=TEXT,
             insertbackground=TEXT,
             relief="flat",
-            font=("Consolas", 9),
+            font=("Consolas", 8),
             wrap="word",
             padx=8,
             pady=6,
         )
-        l_scroll = ttk.Scrollbar(log_body, orient="vertical", command=self.log_text.yview)
+        l_scroll = ttk.Scrollbar(body, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=l_scroll.set, state="disabled")
         self.log_text.pack(side="left", fill="both", expand=True)
         l_scroll.pack(side="right", fill="y")
 
-        guide_text = tk.Text(
-            guide_tab,
-            height=9,
-            bg=SURFACE,
-            fg=TEXT,
-            relief="flat",
-            font=("Segoe UI", 9),
-            wrap="word",
-            padx=4,
-            pady=2,
-        )
-        guide_text.insert(
-            "1.0",
-            "How Medal → Echo Works\n"
-            "• Auto-Clip Titles: Echo reads clip titles from filenames. Medal stores titles inside its SQLite DB. "
-            "This tool names Echo files using your real Medal titles (e.g. '♠️Ace 2026-12-24 01-12-42.mp4') so Echo displays and sorts them accurately.\n"
-            "• Separated Audio Tracks: Echo expects 7 tracks in a fixed order with specific 'handler_name' tags "
-            "(Mix, Desktop, Mic, Game, Voice chat: Discord, Browser, Music). 4/5-track Medal clips are losslessly remuxed (-c:v copy) with zero video quality loss.\n"
-            "• Where to Find Tracks in Echo: Echo's regular player always plays Track 0 (Mix). Open a clip in Echo's Editor and press U "
-            "('Separate audio') to see and adjust Game, Voice Chat, and Mic tracks individually.\n"
-            "• Event Bookmarks: Kill, 2K, 3K, 4K, Ace, Clutch, Death, Rocket League goals, and Steam Achievements are exported to .thumbs/<name>.marks.json (and .deaths.json).\n"
-            "• Safe vs. Space-Saver Mode: Safe mode leaves your Medal folder 100% untouched. Space-Saver remuxes 4/5-track MP4s atomically in-place (optional .medal_bak backup) "
-            "and uses NTFS hardlinks for ~0 GB extra space.\n"
-            "• Rollback & Incremental Sync: Clicking 'Switch Echo Folder' creates a one-time backup (settings.json.pre_medalconverter.bak) so 'Restore Echo Folder' can revert anytime. "
-            "Re-running later only processes new clips.",
-        )
-        guide_text.configure(state="disabled")
-        guide_text.pack(fill="both", expand=True)
-
-        # Progress & Action bar
-        prog_frame = ttk.Frame(self.root)
-        prog_frame.pack(fill="x", padx=16, pady=(6, 2))
-        self.progress = ttk.Progressbar(prog_frame, style="Accent.Horizontal.TProgressbar", mode="determinate")
-        self.progress.pack(fill="x")
-        ttk.Label(prog_frame, textvariable=self.status_text_var, style="Sub.TLabel").pack(anchor="w", pady=(3, 0))
-
-        actions = ttk.Frame(self.root)
-        actions.pack(fill="x", padx=16, pady=(4, 14))
-
-        self.btn_scan = ttk.Button(actions, text="Scan / Refresh", command=self.start_scan)
-        self.btn_scan.pack(side="left", padx=(0, 6))
-
-        self.btn_test = ttk.Button(actions, text="Test 1 Clip", style="Outline.TButton", command=self.start_test_one)
-        self.btn_test.pack(side="left", padx=(0, 6))
-
-        self.btn_convert = ttk.Button(actions, text="Convert / Sync All", style="Primary.TButton", command=self.start_convert_all)
-        self.btn_convert.pack(side="left", padx=(0, 6))
-
-        self.btn_cancel = ttk.Button(actions, text="Cancel", style="Danger.TButton", command=self.cancel_work, state="disabled")
-        self.btn_cancel.pack(side="left", padx=(0, 12))
-
-        self.btn_open_out = ttk.Button(actions, text="Open Output Folder", command=self._open_output_dir)
-        self.btn_open_out.pack(side="right", padx=(6, 0))
-
-        self.btn_echo_restore = ttk.Button(actions, text="Restore Echo Folder", command=self._restore_echo_dir)
-        self.btn_echo_restore.pack(side="right", padx=(6, 0))
-
-        self.btn_echo_switch = ttk.Button(actions, text="Switch Echo Folder", command=self._switch_echo_dir)
-        self.btn_echo_switch.pack(side="right", padx=(6, 0))
+        return page
 
     def _add_path_row(
         self,
@@ -682,16 +877,25 @@ class MedalConverterApp:
         cmd,
         extra_btn: tuple[str, object] | None = None,
     ) -> None:
-        ttk.Label(parent, text=label, style="Card.TLabel", width=24).grid(row=row, column=0, sticky="w", pady=2)
-        ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky="ew", padx=(4, 6), pady=2)
-        btn_col = 2
-        ttk.Button(parent, text="Browse…", command=cmd).grid(row=row, column=btn_col, pady=2)
+        ttk.Label(parent, text=label, style="Card.TLabel", width=21).grid(row=row, column=0, sticky="w", pady=3)
+        ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky="ew", padx=(4, 6), pady=3)
+        ttk.Button(parent, text="Browse…", command=cmd).grid(row=row, column=2, pady=3)
         if extra_btn:
-            ttk.Button(parent, text=extra_btn[0], command=extra_btn[1]).grid(row=row, column=btn_col + 1, padx=(6, 0), pady=2)  # type: ignore[arg-type]
+            ttk.Button(parent, text=extra_btn[0], command=extra_btn[1]).grid(row=row, column=3, padx=(6, 0), pady=3)  # type: ignore[arg-type]
 
-    def _on_mode_change(self) -> None:
-        state = "normal" if self.mode_var.get() == "inplace" else "disabled"
-        self.chk_backup.configure(state=state)
+    def _on_setting_changed(self, mode: bool = False, preview: bool = False) -> None:
+        if mode:
+            state = "normal" if self.mode_var.get() == "inplace" else "disabled"
+            self.chk_backup.configure(state=state)
+        if preview:
+            self._update_title_preview()
+        if self.plans:
+            self.dirty_hint_var.set("Settings changed — click Scan to update")
+
+    def _update_title_preview(self) -> None:
+        base = "♠️Ace" if self.keep_emojis_var.get() else strip_emojis("♠️Ace")
+        suffix = " 2026-12-24 01-12-42" if self.append_date_var.get() else ""
+        self.title_preview_var.set(f"{base}{suffix}.mp4")
 
     def _auto_detect_paths(self) -> None:
         medal_dir = find_default_medal_dir()
@@ -700,7 +904,9 @@ class MedalConverterApp:
         self.medal_db_var.set(str(db) if db else "")
         self.output_dir_var.set(str(default_output_dir(medal_dir)))
         self._log(f"Auto-detected Medal folder: {medal_dir}")
-        self._update_status_pills()
+        self._update_status_indicators()
+        if self.plans:
+            self.dirty_hint_var.set("Paths changed — click Scan to update")
 
     def _locate_ffmpeg(self) -> None:
         f = filedialog.askopenfilename(
@@ -722,7 +928,7 @@ class MedalConverterApp:
         self.ffmpeg_path = ff
         self.ffprobe_path = fp
         self._log(f"Using FFmpeg: {ff}")
-        self._update_status_pills()
+        self._update_status_indicators()
 
     def _browse_medal_dir(self) -> None:
         d = filedialog.askdirectory(initialdir=self.medal_dir_var.get() or str(Path.home()), title="Select Medal Clips Folder")
@@ -732,7 +938,7 @@ class MedalConverterApp:
                 found = find_medal_db(Path(d))
                 if found:
                     self.medal_db_var.set(str(found))
-            self._update_status_pills()
+            self._update_status_indicators()
 
     def _browse_medal_db(self) -> None:
         f = filedialog.askopenfilename(
@@ -741,34 +947,37 @@ class MedalConverterApp:
         )
         if f:
             self.medal_db_var.set(f)
-            self._update_status_pills()
+            self._update_status_indicators()
 
     def _browse_output_dir(self) -> None:
         d = filedialog.askdirectory(initialdir=self.output_dir_var.get() or str(Path.home()), title="Select Echo Output Folder")
         if d:
             self.output_dir_var.set(d)
-            self._update_status_pills()
+            self._update_status_indicators()
 
     def _build_options(self) -> ConvertOptions | None:
         if not self.ffmpeg_path or not self.ffprobe_path:
             messagebox.showerror(
                 "FFmpeg Not Found",
                 "Echo's ffmpeg.exe / ffprobe.exe was not found automatically.\n"
-                "Click 'Locate FFmpeg…' in the top bar or install Echo / add FFmpeg to PATH.",
+                "Open 'Settings & Paths' or click 'Locate FFmpeg…' in the sidebar.",
             )
             return None
         medal_dir = Path(self.medal_dir_var.get().strip())
         if not medal_dir.is_dir():
             messagebox.showerror("Medal Folder Missing", f"Directory does not exist:\n{medal_dir}")
+            self._show_page("settings")
             return None
         db_str = self.medal_db_var.get().strip()
         medal_db = Path(db_str) if db_str else None
         if medal_db and not medal_db.is_file():
             messagebox.showerror("Medal Database Missing", f"Database file does not exist:\n{medal_db}")
+            self._show_page("settings")
             return None
         out_str = self.output_dir_var.get().strip()
         if not out_str:
             messagebox.showerror("Output Folder Missing", "Please choose a valid Echo output folder.")
+            self._show_page("settings")
             return None
         return ConvertOptions(
             medal_dir=medal_dir,
@@ -787,25 +996,36 @@ class MedalConverterApp:
             echo_settings_path=self.echo_settings_path,
         )
 
-    def _update_status_pills(self) -> None:
+    def _update_status_indicators(self) -> None:
         db_p = Path(self.medal_db_var.get()) if self.medal_db_var.get().strip() else None
         if db_p and db_p.is_file():
-            self.pill_db.configure(text="Medal DB: Ready", foreground=SUCCESS)
+            self.dot_db.configure(fg=SUCCESS)
+            self.lbl_db.configure(text="Ready", fg=SUCCESS)
         else:
-            self.pill_db.configure(text="Medal DB: Missing", foreground=DANGER)
+            self.dot_db.configure(fg=WARNING)
+            self.lbl_db.configure(text="Fallback", fg=WARNING)
 
         if self.ffmpeg_path and self.ffprobe_path:
-            self.pill_ff.configure(text="FFmpeg: Ready", foreground=SUCCESS)
-            self.btn_locate_ff.pack_forget()
+            self.dot_ff.configure(fg=SUCCESS)
+            self.lbl_ff.configure(text="Ready", fg=SUCCESS)
+            self.ff_path_var.set(str(self.ffmpeg_path))
+            self.btn_locate_ff_side.pack_forget()
         else:
-            self.pill_ff.configure(text="FFmpeg: Missing", foreground=DANGER)
-            self.btn_locate_ff.pack(side="left", padx=3, after=self.pill_ff)
+            self.dot_ff.configure(fg=DANGER)
+            self.lbl_ff.configure(text="Missing", fg=DANGER)
+            self.ff_path_var.set("Not found")
+            self.btn_locate_ff_side.pack(fill="x", pady=(2, 4))
 
         echo_cfg = read_echo_settings(self.echo_settings_path)
-        cur_clips = str(echo_cfg.get("clips_dir") or "Not set")
-        if len(cur_clips) > 30:
-            cur_clips = "…" + cur_clips[-29:]
-        self.pill_echo.configure(text=f"Echo: {cur_clips}", foreground=TEXT)
+        cur_clips = str(echo_cfg.get("clips_dir") or "")
+        if cur_clips:
+            self.dot_echo.configure(fg=SUCCESS)
+            self.lbl_echo.configure(text="Ready", fg=SUCCESS)
+            self.echo_dir_display_var.set(f"Current Echo clips folder: {cur_clips}")
+        else:
+            self.dot_echo.configure(fg=MUTED)
+            self.lbl_echo.configure(text="Not set", fg=MUTED)
+            self.echo_dir_display_var.set(f"Echo settings file: {self.echo_settings_path}")
 
         has_bak = settings_backup_path(self.echo_settings_path).is_file()
         self.btn_echo_restore.configure(state="normal" if (has_bak and not self._busy) else "disabled")
@@ -821,24 +1041,33 @@ class MedalConverterApp:
         extra = int(self.summary.get("estimated_extra_bytes", 0))
         free = int(self.summary.get("free_bytes", 0))
         if free <= 0:
-            self.disk_label.configure(text=f"Estimated extra space: {format_bytes(extra)}  |  Free space: unknown", foreground=MUTED)
+            self.stat_space_val.configure(text=format_bytes(extra), fg=MUTED)
+            self.stat_space_sub.configure(text="Free: unknown")
             return
 
         ratio = min(1.0, extra / max(1, free))
-        if extra > free:
-            col = DANGER
-        elif ratio > 0.75:
-            col = WARNING
-        else:
-            col = SUCCESS
-
-        self.disk_label.configure(
-            text=f"Estimated extra space: {format_bytes(extra)}  |  Available on output drive: {format_bytes(free)}  ({ratio * 100:.0f}% of free space)",
-            foreground=col,
-        )
+        col = DANGER if extra > free else (WARNING if ratio > 0.75 else SUCCESS)
+        self.stat_space_val.configure(text=format_bytes(extra), fg=col)
+        self.stat_space_sub.configure(text=f"Free: {format_bytes(free)} ({ratio * 100:.0f}%)")
         bar_w = max(3 if extra > 0 else 0, int(w * ratio))
         if bar_w > 0:
             self.disk_canvas.create_rectangle(0, 0, bar_w, h, fill=col, outline="")
+
+    def _update_stat_cards(self) -> None:
+        if not self.summary:
+            return
+        s = self.summary
+        self.stat_total_val.configure(text=str(s["total"]))
+        self.stat_total_sub.configure(text=f"{len(s['games'])} games · {s['with_bookmarks']} w/ marks")
+        self.stat_remux_val.configure(text=str(s["remux"]))
+        self.stat_remux_sub.configure(text=f"Synced: {s['synced']}")
+        self.stat_link_val.configure(text=str(s["hardlink"]))
+        self.stat_link_sub.configure(text="0 GB extra space" if not s["cross_drive"] else "Cross-drive copy")
+        self._draw_disk_meter()
+
+        pending = max(0, s["total"] - s["synced"])
+        self.btn_convert.configure(text=f"Convert All ({pending})" if pending > 0 else "Convert All")
+        self.footer_right_var.set(f"{s['total']} clips · {pending} pending")
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -857,6 +1086,13 @@ class MedalConverterApp:
         self.log_text.insert("end", f"[{ts}] {msg}\n")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+
+    def _copy_log(self) -> None:
+        txt = self.log_text.get("1.0", "end").strip()
+        if txt:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(txt)
+            self.status_text_var.set("Log copied to clipboard.")
 
     def _clear_log(self) -> None:
         self.log_text.configure(state="normal")
@@ -877,16 +1113,17 @@ class MedalConverterApp:
                     self._log(item[1])
                 elif kind == "scan_done":
                     self.plans, self.summary = item[1], item[2]
+                    self.dirty_hint_var.set("")
                     self._refresh_table()
-                    self._update_status_pills()
-                    self._draw_disk_meter()
+                    self._update_status_indicators()
+                    self._update_stat_cards()
                     self._set_busy(False)
                     self._log(
                         f"Scan complete: {self.summary['total']} clips "
                         f"({self.summary['remux']} remux, {self.summary['hardlink']} hardlink, "
                         f"{self.summary['synced']} synced, {self.summary['with_bookmarks']} with bookmarks)."
                     )
-                    self.status_text_var.set("Preview updated.")
+                    self.status_text_var.set("Scan complete — preview ready.")
                 elif kind == "convert_done":
                     results, is_test, test_info = item[1], item[2], item[3]
                     self._set_busy(False)
@@ -901,7 +1138,7 @@ class MedalConverterApp:
                         messagebox.showinfo(
                             "Migration Complete",
                             f"Succeeded: {ok}\nSkipped: {skip}\nFailed: {err}\n\n"
-                            "Tip: Open any converted clip in Echo's Editor and press U ('Separate audio') to view Game, Voice Chat, and Mic tracks.",
+                            "Tip: Open any clip in Echo's Editor and press U ('Separate audio') to view Game, Voice Chat, and Mic tracks.",
                         )
                     if ok > 0:
                         self.start_scan()
@@ -988,7 +1225,6 @@ class MedalConverterApp:
             "audio": lambda p: p.track_summary.lower(),
             "marks": lambda p: len(p.clip.bookmarks),
             "size": lambda p: p.clip.size_bytes,
-            "orig": lambda p: p.clip.source_path.name.lower(),
         }
         if self.sort_col in key_map:
             items.sort(key=key_map[self.sort_col], reverse=self.sort_rev)
@@ -1017,21 +1253,12 @@ class MedalConverterApp:
                     p.track_summary,
                     len(p.clip.bookmarks) or "",
                     format_bytes(p.clip.size_bytes),
-                    p.clip.source_path.name,
                 ),
                 tags=(tag,),
             )
 
         if self.summary:
-            s = self.summary
-            self.summary_lbl.configure(
-                text=(
-                    f"Showing {len(items)} / {s['total']}  ·  "
-                    f"Remux: {s['remux']}  ·  Hardlink: {s['hardlink']}  ·  "
-                    f"Synced: {s['synced']}  ·  Bookmarks: {s['with_bookmarks']}  ·  "
-                    f"Games: {len(s['games'])}"
-                )
-            )
+            self.summary_lbl.configure(text=f"Showing {len(items)} / {self.summary['total']}")
 
     def _show_context_menu(self, event: tk.Event) -> None:
         iid = self.tree.identify_row(event.y)
@@ -1055,39 +1282,27 @@ class MedalConverterApp:
         if not plan:
             return
         c = plan.clip
+        self.drawer_hint.configure(text=f"{c.source_path.name}  ·  {_fmt_duration(c.duration)}  ·  {format_bytes(c.size_bytes)}")
+
         lines = [
-            f"Source:       {c.source_path}",
-            f"Echo Target:  {plan.target_path}",
-            f"Action:       {_action_label(plan.action)}  |  Duration: {_fmt_duration(c.duration)}  |  Size: {format_bytes(c.size_bytes)}",
-            f"Medal Title:  {c.raw_title or '(empty)'}  |  Game: {plan.target_folder}  |  Edit: {'Yes' if c.is_edit else 'No'}",
+            f"Original: {c.source_path}",
+            f"Target:   {plan.target_path}",
         ]
         if c.collections or c.tags:
-            lines.append(f"Tags/Coll.:   {', '.join([*c.collections, *c.tags])}")
+            lines.append(f"Tags:     {', '.join([*c.collections, *c.tags])}")
         if plan.warnings:
-            lines.append(f"WARNING:      {'; '.join(plan.warnings)}")
+            lines.append(f"WARNING:  {'; '.join(plan.warnings)}")
 
-        lines.append("\nMedal Audio Tracks (current):")
-        if c.probed_streams:
-            for s in c.probed_streams:
-                lbl = s.name or s.title or s.handler_name or "—"
-                lines.append(f"  a:{s.audio_index} [{s.codec}] name={s.name!r} handler={s.handler_name!r} ({lbl})")
-        else:
-            lines.append("  (no audio streams detected)")
-
-        lines.append("\nEcho Audio Track Plan (target):")
         if plan.slots:
-            for sl in plan.slots:
-                src_desc = "Silence (AAC 32k)" if sl.is_silence else f"Source a:{sl.source_audio_indices}{' (amix)' if sl.needs_mix else ' (copy)'}"
-                lines.append(f"  a:{sl.slot}  {sl.label:<28} ← {src_desc}")
+            mapped = ", ".join(f"{sl.slot}:{sl.label}" for sl in plan.slots if not sl.is_silence)
+            lines.append(f"Tracks:   {mapped}")
         else:
-            lines.append(f"  {plan.track_summary}")
+            lines.append(f"Tracks:   {plan.track_summary}")
 
         if c.bookmarks:
-            lines.append(f"\nEvent Bookmarks ({len(c.bookmarks)}):")
-            for bm in c.bookmarks[:15]:
-                lines.append(f"  {_fmt_duration(bm.time)}  {bm.name}")
-            if len(c.bookmarks) > 15:
-                lines.append(f"  ... (+{len(c.bookmarks) - 15} more)")
+            bm_str = ", ".join(f"{_fmt_duration(b.time)} {b.name}" for b in c.bookmarks[:10])
+            more = f" (+{len(c.bookmarks) - 10})" if len(c.bookmarks) > 10 else ""
+            lines.append(f"Marks:    {bm_str}{more}")
 
         self.detail_text.configure(state="normal")
         self.detail_text.delete("1.0", "end")
@@ -1125,7 +1340,7 @@ class MedalConverterApp:
         if not options:
             return
         if not self.plans:
-            messagebox.showinfo("No Scan Yet", "Please click 'Scan / Refresh' first.")
+            messagebox.showinfo("No Scan Yet", "Please click 'Scan' first.")
             return
 
         sel = self.tree.selection()
@@ -1173,7 +1388,7 @@ class MedalConverterApp:
         if not options:
             return
         if not self.plans:
-            messagebox.showinfo("No Scan Yet", "Please click 'Scan / Refresh' first.")
+            messagebox.showinfo("No Scan Yet", "Please click 'Scan' first.")
             return
 
         pending = [p for p in self.plans if p.action != "skip_synced"]
@@ -1251,7 +1466,7 @@ class MedalConverterApp:
         try:
             bak = update_echo_clips_dir(self.echo_settings_path, out_dir)
             self._log(f"Switched Echo clips_dir to {out_dir} (backup: {bak.name})")
-            self._update_status_pills()
+            self._update_status_indicators()
             messagebox.showinfo("Echo Updated", f"Echo now points to:\n{out_dir}\n\nBackup saved at:\n{bak}")
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("Failed to Switch Echo Folder", str(exc))
@@ -1261,7 +1476,7 @@ class MedalConverterApp:
             orig = restore_echo_clips_dir(self.echo_settings_path)
             if orig:
                 self._log(f"Restored Echo clips_dir to {orig}")
-                self._update_status_pills()
+                self._update_status_indicators()
                 messagebox.showinfo("Echo Restored", f"Echo now points back to:\n{orig}")
             else:
                 messagebox.showinfo("No Backup Found", "No settings backup was found to restore.")

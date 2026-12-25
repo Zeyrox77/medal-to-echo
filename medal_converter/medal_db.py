@@ -6,8 +6,11 @@ import sqlite3
 from pathlib import Path
 from urllib.parse import quote
 
+from .jsonb import decode_sqlite_jsonb
 from .models import BookmarkInfo, ClipRecord
 from .naming import clean_folder_name, resolve_game_name
+
+_MEDAL_ROOT_MARKERS = {"clips", "edits", "imported", "video-editor"}
 
 SKIP_SCAN_DIRS = {
     "databases",
@@ -191,6 +194,43 @@ def _parse_bookmarks(raw: object) -> list[BookmarkInfo]:
     return out
 
 
+def _recover_relocated_path(vp: Path, medal_dir: Path) -> Path | None:
+    """If a user moved their Medal folder, try matching relative Clips/Edits/Imported subpath."""
+    parts = vp.parts
+    for i, part in enumerate(parts):
+        if part.lower() in _MEDAL_ROOT_MARKERS:
+            candidate = medal_dir.joinpath(*parts[i:])
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _decode_metadata_blob(meta_raw: object) -> dict | None:
+    if isinstance(meta_raw, dict):
+        return meta_raw
+    if isinstance(meta_raw, (bytes, bytearray, memoryview)):
+        raw = bytes(meta_raw)
+        # Try pure-Python SQLite JSONB decoder first (needed on SQLite < 3.45)
+        try:
+            decoded = decode_sqlite_jsonb(raw)
+            if isinstance(decoded, dict):
+                return decoded
+        except (ValueError, UnicodeDecodeError):
+            pass
+        try:
+            decoded = json.loads(raw.decode("utf-8", errors="replace"))
+            return decoded if isinstance(decoded, dict) else {}
+        except json.JSONDecodeError:
+            return None
+    if isinstance(meta_raw, str):
+        try:
+            decoded = json.loads(meta_raw)
+            return decoded if isinstance(decoded, dict) else {}
+        except json.JSONDecodeError:
+            return None
+    return {}
+
+
 def _read_metadata_json(conn: sqlite3.Connection) -> list[tuple]:
     cur = conn.cursor()
     # Try SQLite's built-in json(metadata) for JSONB blobs (SQLite 3.45+)
@@ -200,7 +240,7 @@ def _read_metadata_json(conn: sqlite3.Connection) -> list[tuple]:
             "FROM contents WHERE video_path IS NOT NULL"
         ).fetchall()
     except sqlite3.OperationalError:
-        # Fallback if metadata is stored as plain JSON text
+        # Fallback for SQLite < 3.45 (Python 3.11 / early 3.12): decode JSONB in Python
         return cur.execute(
             "SELECT local_content_id, video_path, created_at, category_id, metadata "
             "FROM contents WHERE video_path IS NOT NULL"
@@ -238,21 +278,9 @@ def load_medal_clips(
             if not vp_str:
                 continue
             vp = Path(vp_str)
-            if isinstance(meta_raw, bytes):
-                try:
-                    meta = json.loads(meta_raw.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
-                    stats["db_errors"] += 1
-                    meta = {}
-            elif isinstance(meta_raw, str):
-                try:
-                    meta = json.loads(meta_raw)
-                except json.JSONDecodeError:
-                    stats["db_errors"] += 1
-                    meta = {}
-            else:
-                meta = {}
-            if not isinstance(meta, dict):
+            meta = _decode_metadata_blob(meta_raw)
+            if meta is None:
+                stats["db_errors"] += 1
                 meta = {}
 
             raw_rows.append((str(lid), vp, int(created_at or 0), cat_id, meta))
@@ -270,10 +298,13 @@ def load_medal_clips(
         stats["db_errors"] += leg_errs
 
     for lid, vp, created_at, cat_id, meta in raw_rows:
-        norm = os.path.normcase(os.path.abspath(str(vp)))
         if not vp.is_file():
-            stats["db_missing"] += 1
-            continue
+            recovered = _recover_relocated_path(vp, medal_dir)
+            if recovered is None:
+                stats["db_missing"] += 1
+                continue
+            vp = recovered
+        norm = os.path.normcase(os.path.abspath(str(vp)))
         seen_paths.add(norm)
         stats["db_existing"] += 1
 
@@ -316,6 +347,7 @@ def load_medal_clips(
                 bookmarks=_parse_bookmarks(meta.get("bookmarks")),
                 db_audio_streams=db_audio,
                 recorder_process=str(recorder.get("processName") or ""),
+                mic_device_name=str(recorder.get("microphoneDeviceName") or ""),
                 from_db=True,
             )
         )

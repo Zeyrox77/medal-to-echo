@@ -43,6 +43,7 @@ class ClipRecord:
     bookmarks: list[BookmarkInfo] = field(default_factory=list)
     db_audio_streams: list[dict] = field(default_factory=list)
     recorder_process: str = ""
+    mic_device_name: str = ""
     probed_streams: list[AudioStreamInfo] | None = None
     from_db: bool = True
 

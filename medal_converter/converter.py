@@ -75,6 +75,7 @@ def _plan_single_clip(
             clip.db_audio_streams,
             my_apps,
             clip.recorder_process,
+            clip.mic_device_name,
         )
     elif clip.db_audio_streams:
         count = len(clip.db_audio_streams)
@@ -292,7 +293,13 @@ def _execute_one_plan(
         streams, dur = probe_streams(options.ffprobe_path, src)
         if clip.duration <= 0 and dur > 0:
             clip.duration = dur
-        needs_remux, slots, _ = plan_audio_tracks(streams, clip.db_audio_streams, my_apps, clip.recorder_process)
+        needs_remux, slots, _ = plan_audio_tracks(
+            streams, clip.db_audio_streams, my_apps, clip.recorder_process, clip.mic_device_name
+        )
+
+    source_codecs: dict[int, str] | None = None
+    if clip.probed_streams:
+        source_codecs = {s.audio_index: s.codec.lower() for s in clip.probed_streams}
 
     actual_action = plan.action
     out_dur = clip.duration
@@ -312,6 +319,7 @@ def _execute_one_plan(
                 dst_tmp,
                 clip.duration,
                 slots,
+                source_codecs=source_codecs,
             )
             out_dur = info.get("duration") or clip.duration
             _restore_timestamps(dst_tmp, clip.mtime)
@@ -327,6 +335,7 @@ def _execute_one_plan(
                 src_tmp,
                 clip.duration,
                 slots,
+                source_codecs=source_codecs,
             )
             out_dur = info.get("duration") or clip.duration
             _restore_timestamps(src_tmp, clip.mtime)
