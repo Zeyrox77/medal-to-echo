@@ -32,7 +32,7 @@ from medal_converter.echo_meta import (
     update_echo_clips_dir,
     write_clip_sidecars,
 )
-from medal_converter.models import BookmarkInfo, ClipPlan, ClipRecord, ConvertOptions
+from medal_converter.models import AudioStreamInfo, BookmarkInfo, ClipPlan, ClipRecord, ConvertOptions
 from medal_converter.paths import find_echo_tools, subprocess_kwargs
 
 
@@ -529,6 +529,35 @@ class TestAudioAndRemux(unittest.TestCase):
             self.assertEqual(meta["clipA"]["tags"], ["Tag1", "Tag2", "Tag3"])
             favs = json.loads((thumbs / "favorites.json").read_text("utf-8"))
             self.assertEqual(favs, ["clipA"])
+
+    def test_plan_audio_tracks_silent_bitrate_preview_shortcut(self) -> None:
+        streams_one_silent = [
+            AudioStreamInfo(index=1, audio_index=0, codec="aac", name="All Audio", bitrate=195000),
+            AudioStreamInfo(index=2, audio_index=1, codec="aac", name="Game", bitrate=180000),
+            AudioStreamInfo(index=3, audio_index=2, codec="aac", name="Discord", bitrate=92000),
+            AudioStreamInfo(index=4, audio_index=3, codec="aac", name="Yapfast", bitrate=2273),
+            AudioStreamInfo(index=5, audio_index=4, codec="aac", name="Microphone", bitrate=190000),
+        ]
+        needs_remux, slots, summary = plan_audio_tracks(streams_one_silent)
+        self.assertTrue(needs_remux)
+        voice_slot = next(s for s in slots if s.slot == 4)
+        self.assertEqual(voice_slot.label, "Voice chat: Discord")
+        self.assertFalse(voice_slot.needs_mix)
+        self.assertIn("Discord", summary)
+        self.assertNotIn("Yapfast", summary)
+
+        streams_both_loud = [
+            AudioStreamInfo(index=1, audio_index=0, codec="aac", name="All Audio", bitrate=195000),
+            AudioStreamInfo(index=2, audio_index=1, codec="aac", name="Game", bitrate=180000),
+            AudioStreamInfo(index=3, audio_index=2, codec="aac", name="Discord", bitrate=92000),
+            AudioStreamInfo(index=4, audio_index=3, codec="aac", name="Yapfast", bitrate=108000),
+            AudioStreamInfo(index=5, audio_index=4, codec="aac", name="Microphone", bitrate=190000),
+        ]
+        _nr, slots_both, summary_both = plan_audio_tracks(streams_both_loud)
+        voice_both = next(s for s in slots_both if s.slot == 4)
+        self.assertTrue(voice_both.needs_mix)
+        self.assertEqual(voice_both.label, "Voice chat: Discord + Yapfast")
+        self.assertIn("Discord+Yapfast", summary_both)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,10 @@ _DEFAULT_DATE_TITLE_RE = re.compile(
 )
 _MEDAL_FILENAME_RE = re.compile(r"^MedalTV([A-Za-z0-9_]+?)(\d{14,})", re.IGNORECASE)
 _ECHO_EDIT_SUFFIX_RE = re.compile(r"\((edit|trim)( \d+)?\)$", re.IGNORECASE)
+_ECHO_DATE_SUFFIX_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}(?: \((?:edit|trim)(?: \d+)?\))?$",
+    re.IGNORECASE,
+)
 
 # Emoji & symbol ranges used by Medal auto-clips (♠️, 👊, 🔥, 🗡️, ✌️, ⚔️, 💰, etc.)
 _EMOJI_RE = re.compile(
@@ -217,6 +221,10 @@ def build_stem(clip: ClipRecord, keep_emojis: bool = True, append_date: bool = T
     ts = clip.created_at if clip.created_at > 0 else clip.mtime
     date_str = format_echo_date(ts)
 
+    # Preserve native Echo clip stems verbatim (never strip emojis, double-date, or re-tag)
+    if clip.source_kind == "echo":
+        return clean_clip_name(clip.raw_title or clip.source_path.stem) or f"Clip {date_str}"
+
     raw = strip_accidental_video_ext(clip.raw_title or "")
     if is_default_medal_title(raw):
         base = clean_clip_name(clip.game or "Clip") or "Clip"
@@ -227,7 +235,7 @@ def build_stem(clip: ClipRecord, keep_emojis: bool = True, append_date: bool = T
         if not title:
             base = clean_clip_name(clip.game or "Clip") or "Clip"
             stem = f"{base} {date_str}"
-        elif append_date:
+        elif append_date and not _ECHO_DATE_SUFFIX_RE.search(title):
             stem = f"{title} {date_str}"
         else:
             stem = title
@@ -251,13 +259,22 @@ def build_stem(clip: ClipRecord, keep_emojis: bool = True, append_date: bool = T
     return clean_clip_name(stem) or f"Clip {date_str}"
 
 
-def deduplicate_stems(plans: list[ClipPlan]) -> None:
+def deduplicate_stems(plans: list[ClipPlan], reserved_stems: set[str] | None = None) -> None:
     """Ensure every clip has a unique case-insensitive stem globally (Echo keys .thumbs by stem)."""
-    used_stems: set[str] = set()
+    used_stems: set[str] = {s.lower() for s in (reserved_stems or ()) if s}
     used_rel_paths: set[str] = set()
 
+    # Lock already-synced clips first so existing Echo files & sidecars are never renamed
+    for plan in plans:
+        if plan.already_synced:
+            used_stems.add(plan.target_stem.lower())
+            used_rel_paths.add(plan.target_rel.lower())
+
     # Deterministic order: oldest first, then source filename
-    ordered = sorted(plans, key=lambda p: (p.clip.created_at or p.clip.mtime, p.clip.source_path.name.lower()))
+    ordered = sorted(
+        (p for p in plans if not p.already_synced),
+        key=lambda p: (p.clip.created_at or p.clip.mtime, p.clip.source_path.name.lower()),
+    )
     for plan in ordered:
         ext = plan.clip.source_path.suffix.lower() or ".mp4"
         if ext not in (".mp4", ".mkv", ".mov", ".webm"):

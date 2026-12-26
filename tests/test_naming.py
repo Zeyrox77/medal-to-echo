@@ -148,6 +148,76 @@ class TestNaming(unittest.TestCase):
         self.assertEqual(plans[1].target_stem, "ace (2)")
         self.assertEqual(plans[2].target_stem, "Ace (3)")
 
+    def test_build_stem_no_double_date_and_echo_verbatim(self) -> None:
+        ts = int(dt.datetime(2026, 12, 25, 22, 15, 0).timestamp())
+        medal_rec = ClipRecord(
+            content_id="m1",
+            source_path=Path("C:/Medal/Clips/Valorant/MedalTVValorant20261225221500123.mp4"),
+            rel_folder="Clips/Valorant",
+            game="Valorant",
+            raw_title="Ace 2026-12-25 22-15-00",
+            created_at=ts,
+            mtime=float(ts),
+            size_bytes=1000,
+            duration=20.0,
+        )
+        self.assertEqual(
+            build_stem(medal_rec, keep_emojis=True, append_date=True),
+            "Ace 2026-12-25 22-15-00",
+        )
+
+        echo_rec = ClipRecord(
+            content_id="e1",
+            source_path=Path("C:/Echo/Valorant/♠️Ace 2026-12-05 22-23-58 (edit).mp4"),
+            rel_folder="Valorant",
+            game="Valorant",
+            raw_title="♠️Ace 2026-12-05 22-23-58 (edit)",
+            created_at=ts,
+            mtime=float(ts),
+            size_bytes=1000,
+            duration=15.0,
+            is_edit=True,
+            source_kind="echo",
+        )
+        self.assertEqual(
+            build_stem(echo_rec, keep_emojis=False, append_date=True),
+            "♠️Ace 2026-12-05 22-23-58 (edit)",
+        )
+
+    def test_deduplicate_stems_respects_reserved_and_synced(self) -> None:
+        def mk_plan(cid: str, folder: str, stem: str, ts: int, synced: bool = False) -> ClipPlan:
+            rec = ClipRecord(
+                content_id=cid,
+                source_path=Path(f"C:/src/{cid}.mp4"),
+                rel_folder="",
+                game=folder,
+                raw_title=stem,
+                created_at=ts,
+                mtime=float(ts),
+                size_bytes=1,
+                duration=1.0,
+            )
+            return ClipPlan(
+                clip=rec,
+                target_folder=folder,
+                target_stem=stem,
+                target_path=Path(f"C:/out/{folder}/{stem}.mp4"),
+                action="skip_synced" if synced else "hardlink",
+                needs_remux=False,
+                track_summary="",
+                already_synced=synced,
+            )
+
+        plans = [
+            mk_plan("new1", "Valorant", "MyClip", 100),
+            mk_plan("old1", "Valorant", "SyncedClip", 500, synced=True),
+            mk_plan("new2", "Valorant", "SyncedClip", 200),
+        ]
+        deduplicate_stems(plans, reserved_stems={"myclip"})
+        self.assertEqual(plans[0].target_stem, "MyClip (2)")
+        self.assertEqual(plans[1].target_stem, "SyncedClip")
+        self.assertEqual(plans[2].target_stem, "SyncedClip (2)")
+
 
 if __name__ == "__main__":
     unittest.main()

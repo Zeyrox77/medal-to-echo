@@ -16,6 +16,7 @@ from .converter import (
     delete_inplace_backups,
     execute_plans,
     list_inplace_backups,
+    load_sync_state,
     replan_records,
     restore_inplace_backups,
     scan_and_plan,
@@ -116,7 +117,16 @@ def _fmt_duration(seconds: float) -> str:
     return f"{m}:{sec:02d}"
 
 
-def _action_label(action: str) -> str:
+def _action_label(plan_or_action: ClipPlan | str) -> str:
+    if isinstance(plan_or_action, ClipPlan):
+        action = plan_or_action.action
+        if plan_or_action.clip.source_kind == "echo":
+            if action == "hardlink":
+                return "Echo Link"
+            if action == "copy":
+                return "Echo Copy"
+    else:
+        action = plan_or_action
     return {
         "hardlink": "Hardlink",
         "copy": "Copy",
@@ -182,6 +192,7 @@ class MedalConverterApp:
         self.write_meta_var = tk.BooleanVar(value=True)
         self.copy_thumbs_var = tk.BooleanVar(value=True)
         self.include_unindexed_var = tk.BooleanVar(value=True)
+        self.include_existing_echo_var = tk.BooleanVar(value=True)
         self.keep_backup_var = tk.BooleanVar(value=False)
         self.faststart_var = tk.BooleanVar(value=False)
         self.workers_var = tk.IntVar(value=default_worker_count())
@@ -236,6 +247,7 @@ class MedalConverterApp:
         self.append_date_var.trace_add("write", lambda *_: self._on_replan_option_changed(preview=True))
         self.keep_backup_var.trace_add("write", lambda *_: self._on_replan_option_changed())
         self.include_unindexed_var.trace_add("write", lambda *_: self._mark_rescan_needed())
+        self.include_existing_echo_var.trace_add("write", lambda *_: self._mark_rescan_needed())
 
         self._poll_queue()
         if auto_scan and self.ffprobe_path and Path(self.medal_dir_var.get()).is_dir():
@@ -621,6 +633,7 @@ class MedalConverterApp:
                 "Pending only",
                 "Remux needed",
                 "Hardlink only",
+                "Existing Echo clips",
                 "Already synced",
                 "With bookmarks",
                 "With warnings",
@@ -698,6 +711,8 @@ class MedalConverterApp:
         self.tree.tag_configure("remux_odd", background=ROW_ALT, foreground=WARNING)
         self.tree.tag_configure("hardlink_even", background=SURFACE, foreground=TEXT)
         self.tree.tag_configure("hardlink_odd", background=ROW_ALT, foreground=TEXT)
+        self.tree.tag_configure("echo_even", background=SURFACE, foreground=CYAN)
+        self.tree.tag_configure("echo_odd", background=ROW_ALT, foreground=CYAN)
         self.tree.tag_configure("synced_even", background=SURFACE, foreground=SUCCESS)
         self.tree.tag_configure("synced_odd", background=ROW_ALT, foreground=SUCCESS)
         self.tree.tag_configure("warn_even", background=SURFACE, foreground=DANGER)
@@ -839,6 +854,12 @@ class MedalConverterApp:
         w_row.grid(row=3, column=1, sticky="w", pady=2)
         tk.Label(w_row, text="Parallel workers (1–8):", bg=SURFACE, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
         ttk.Spinbox(w_row, from_=1, to=8, width=4, textvariable=self.workers_var).pack(side="left")
+
+        ttk.Checkbutton(
+            opts,
+            text="Include existing Echo clips (merge from Echo folder)",
+            variable=self.include_existing_echo_var,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         preview_box = tk.Frame(f3, bg=SURFACE_ALT, padx=10, pady=6)
         preview_box.pack(fill="x", pady=(8, 0))
@@ -1062,10 +1083,20 @@ class MedalConverterApp:
                 messagebox.showerror("Output Folder Missing", "Please choose a valid Echo output folder.")
                 self._show_page("settings")
             return None
+        output_dir = Path(out_str)
+        if _norm_path_str(str(output_dir)) == _norm_path_str(str(medal_dir)):
+            if not silent:
+                messagebox.showerror(
+                    "Invalid Output Folder",
+                    "Echo output folder cannot be the same as the Medal clips folder.\n"
+                    "Please choose a separate folder (e.g. Echo_Clips).",
+                )
+                self._show_page("settings")
+            return None
         return ConvertOptions(
             medal_dir=medal_dir,
             medal_db=medal_db,
-            output_dir=Path(out_str),
+            output_dir=output_dir,
             ffmpeg_path=self.ffmpeg_path,
             ffprobe_path=self.ffprobe_path,
             mode=self.mode_var.get(),
@@ -1075,6 +1106,7 @@ class MedalConverterApp:
             write_meta=self.write_meta_var.get(),
             copy_thumbnails=self.copy_thumbs_var.get(),
             include_unindexed=self.include_unindexed_var.get(),
+            include_existing_echo=self.include_existing_echo_var.get(),
             keep_inplace_backup=self.keep_backup_var.get(),
             faststart=self.faststart_var.get(),
             max_workers=max(1, min(8, int(self.workers_var.get() or default_worker_count()))),
@@ -1202,11 +1234,20 @@ class MedalConverterApp:
             return
         s = self.summary
         self.stat_total_val.configure(text=str(s["total"]))
-        self.stat_total_sub.configure(text=f"{len(s['games'])} games · {s['with_bookmarks']} w/ marks")
+        echo_n = int(s.get("echo_existing", 0))
+        if echo_n > 0:
+            medal_n = max(0, s["total"] - echo_n)
+            self.stat_total_sub.configure(text=f"{medal_n} Medal + {echo_n} Echo · {len(s['games'])} games")
+        else:
+            self.stat_total_sub.configure(text=f"{len(s['games'])} games · {s['with_bookmarks']} w/ marks")
         self.stat_remux_val.configure(text=str(s["remux"]))
         self.stat_remux_sub.configure(text=f"Synced: {s['synced']}")
         self.stat_link_val.configure(text=str(s["hardlink"]))
-        self.stat_link_sub.configure(text="0 GB extra space" if not s["cross_drive"] else "Cross-drive copy")
+        copy_n = int(s.get("copy", 0))
+        if copy_n > 0:
+            self.stat_link_sub.configure(text=f"{copy_n} cross-drive copy")
+        else:
+            self.stat_link_sub.configure(text="0 GB extra space" if not s["cross_drive"] else "Cross-drive copy")
         self._draw_disk_meter()
 
         pending = max(0, s["total"] - s["synced"])
@@ -1262,7 +1303,7 @@ class MedalConverterApp:
                     self._records = [p.clip for p in self.plans]
                     self._db_stats = {
                         k: self.summary.get(k, 0)
-                        for k in ("db_rows", "db_existing", "db_missing", "unindexed", "db_errors")
+                        for k in ("db_rows", "db_existing", "db_missing", "unindexed", "db_errors", "echo_existing")
                     }
                     self.dirty_hint_var.set("")
                     self._refresh_table()
@@ -1342,6 +1383,8 @@ class MedalConverterApp:
                 continue
             elif flt == "Hardlink only" and p.action != "hardlink":
                 continue
+            elif flt == "Existing Echo clips" and p.clip.source_kind != "echo":
+                continue
             elif flt == "Already synced" and p.action != "skip_synced":
                 continue
             elif flt == "With bookmarks" and not p.clip.bookmarks:
@@ -1391,6 +1434,8 @@ class MedalConverterApp:
                 tag = f"warn_{parity}"
             elif p.action == "skip_synced":
                 tag = f"synced_{parity}"
+            elif p.clip.source_kind == "echo":
+                tag = f"echo_{parity}"
             elif p.action in ("remux_copy", "remux_inplace_hardlink"):
                 tag = f"remux_{parity}"
             else:
@@ -1401,7 +1446,7 @@ class MedalConverterApp:
                 "end",
                 iid=iid,
                 values=(
-                    _action_label(p.action),
+                    _action_label(p),
                     p.target_folder,
                     p.target_stem,
                     p.track_summary,
@@ -1439,8 +1484,12 @@ class MedalConverterApp:
         self.drawer_hint.configure(text=f"{c.source_path.name}  ·  {_fmt_duration(c.duration)}  ·  {format_bytes(c.size_bytes)}")
 
         lines = [f"Original: {c.source_path}", f"Target:   {plan.target_path}"]
+        if c.source_kind == "echo":
+            lines.append("Source:   Existing Echo clip (preserved natively with sidecars)")
         if c.collections or c.tags:
             lines.append(f"Tags:     {', '.join([*c.collections, *c.tags])}")
+        if c.note:
+            lines.append(f"Note:     {c.note}")
         if plan.warnings:
             lines.append(f"WARNING:  {'; '.join(plan.warnings)}")
         if plan.slots:
@@ -1506,7 +1555,7 @@ class MedalConverterApp:
 
         self._cancel_event.clear()
         self._set_busy(True)
-        self._log(f"Running 1-clip test: {chosen.target_rel} ({_action_label(chosen.action)})")
+        self._log(f"Running 1-clip test: {chosen.target_rel} ({_action_label(chosen)})")
 
         def worker() -> None:
             import time
@@ -1648,17 +1697,51 @@ class MedalConverterApp:
         if not out_dir.is_dir():
             messagebox.showwarning("Output Folder Missing", f"Convert at least one clip or create this folder first:\n{out_dir}")
             return
-        if running_target_processes(("EchoClip.exe",)):
+        if running_target_processes(("EchoClip.exe", "Echo.exe")):
             if not messagebox.askyesno(
                 "Echo Is Running",
                 "EchoClip.exe is currently running and may overwrite settings.json on exit.\n"
                 "Please close Echo completely (including the system tray icon) first.\n\nSwitch folder anyway?",
             ):
                 return
+
+        # Warn if Echo currently points to a separate folder containing unported video clips
+        echo_cfg = read_echo_settings(self.echo_settings_path)
+        cur_clips = str(echo_cfg.get("clips_dir") or "").strip()
+        medal_str = self.medal_dir_var.get().strip()
+        unported_msg = ""
+        if (
+            cur_clips
+            and _norm_path_str(cur_clips) != _norm_path_str(str(out_dir))
+            and _norm_path_str(cur_clips) != _norm_path_str(medal_str)
+        ):
+            cur_dir = Path(cur_clips)
+            if cur_dir.is_dir():
+                sync_state = load_sync_state(out_dir)
+                synced_srcs = {
+                    _norm_path_str(str(v.get("source_path") or ""))
+                    for v in sync_state.values()
+                    if isinstance(v, dict)
+                }
+                unported = 0
+                for root, dirs, files in os.walk(cur_dir):
+                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                    for fname in files:
+                        fp = Path(root) / fname
+                        if fp.suffix.lower() not in (".mp4", ".mkv", ".mov", ".webm"):
+                            continue
+                        if _norm_path_str(str(fp)) not in synced_srcs:
+                            unported += 1
+                if unported > 0:
+                    unported_msg = (
+                        f"\n\nWARNING: {unported} clip(s) in Echo's current folder have not been ported to "
+                        f"{out_dir.name} yet. Click 'Scan' + 'Convert All' first if you want to keep seeing them in Echo."
+                    )
+
         if not messagebox.askyesno(
             "Switch Echo Clips Folder",
             f"Update Echo's 'clips_dir' in settings.json to:\n\n{out_dir}\n\n"
-            "A one-time backup will be created automatically so you can restore anytime.",
+            f"A one-time backup will be created automatically so you can restore anytime.{unported_msg}",
         ):
             return
         try:

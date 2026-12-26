@@ -2,20 +2,68 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import threading
+import time
 from pathlib import Path
 
 from .models import BookmarkInfo, ClipRecord
+from .paths import is_same_or_subpath
 
 SETTINGS_BACKUP_SUFFIX = ".pre_medalconverter.bak"
+_SHARING_VIOLATION_WINERRORS = {5, 32, 33}
+_ECHO_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm"}
+_ECHO_KNOWN_SIDECAR_SUFFIXES = (
+    ".jpg",
+    ".card720.jpg",
+    ".scrub.jpg",
+    ".dur",
+    ".marks.json",
+    ".deaths.json",
+    ".edsound.json",
+    ".project.json",
+    ".captions.json",
+    ".srt",
+    ".vtt",
+)
+_SAFE_SIDECAR_SUFFIX_RE = re.compile(r"\.[a-z0-9]+(?:\.[a-z0-9]+)?")
+_LIBRARY_META_FILES = {
+    "meta.json",
+    "favorites.json",
+    "opened.json",
+    "cloud.json",
+    "cloud.json.bak",
+    "cloud_tidy.txt",
+    "medal_echo_sync.json",
+}
 
 
-def write_text_atomic(path: Path, text: str) -> None:
+def _is_retryable_fs_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _SHARING_VIOLATION_WINERRORS
+
+
+def write_text_atomic(path: Path, text: str, retries: int = 8, delay_s: float = 0.15) -> None:
     """Atomically write UTF-8 text WITHOUT BOM (required by Echo's serde_json parser)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        for attempt in range(retries):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                if attempt < retries - 1 and _is_retryable_fs_error(exc):
+                    time.sleep(delay_s)
+                    continue
+                raise
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def write_json_atomic(path: Path, data: object, indent: int | None = None) -> None:
@@ -155,6 +203,222 @@ def _read_json_safe(path: Path, default):
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return default
+
+
+def read_echo_library_meta(thumbs_dir: Path) -> tuple[dict[str, tuple[list[str], str]], set[str]]:
+    """Read Echo's library-wide meta.json (stem -> (tags, note)) and favorites.json."""
+    meta_out: dict[str, tuple[list[str], str]] = {}
+    fav_out: set[str] = set()
+    if not thumbs_dir.is_dir():
+        return meta_out, fav_out
+
+    raw_meta = _read_json_safe(thumbs_dir / "meta.json", {})
+    if isinstance(raw_meta, dict):
+        for stem, entry in raw_meta.items():
+            if not isinstance(stem, str) or not isinstance(entry, dict):
+                continue
+            tags_raw = entry.get("tags")
+            tags = [str(t).strip() for t in tags_raw if isinstance(t, str) and str(t).strip()] if isinstance(tags_raw, list) else []
+            note = str(entry.get("note") or "").strip()
+            if tags or note:
+                meta_out[stem] = (tags, note)
+
+    raw_favs = _read_json_safe(thumbs_dir / "favorites.json", [])
+    if isinstance(raw_favs, list):
+        for stem in raw_favs:
+            if isinstance(stem, str) and stem.strip():
+                fav_out.add(stem)
+
+    return meta_out, fav_out
+
+
+def read_echo_clip_sidecar_info(thumbs_dir: Path, stem: str) -> tuple[float, list[BookmarkInfo], Path | None]:
+    """Read duration, bookmarks (for preview counts), and thumbnail path from Echo sidecars."""
+    if not thumbs_dir.is_dir():
+        return 0.0, [], None
+
+    dur = 0.0
+    dur_path = thumbs_dir / f"{stem}.dur"
+    if dur_path.is_file():
+        try:
+            val = float(dur_path.read_text(encoding="utf-8-sig").strip())
+            if val > 0:
+                dur = val
+        except (OSError, ValueError):
+            dur = 0.0
+
+    marks: list[BookmarkInfo] = []
+    marks_path = thumbs_dir / f"{stem}.marks.json"
+    raw_marks = _read_json_safe(marks_path, [])
+    if isinstance(raw_marks, list):
+        for item in raw_marks:
+            if isinstance(item, (int, float)):
+                t = float(item)
+                if t >= 0:
+                    marks.append(BookmarkInfo(time=t, name="Bookmark"))
+            elif isinstance(item, dict) and "t" in item:
+                try:
+                    t = float(item["t"])
+                except (TypeError, ValueError):
+                    continue
+                if t >= 0:
+                    lbl = str(item.get("l") or item.get("k") or "Bookmark").strip() or "Bookmark"
+                    marks.append(BookmarkInfo(time=t, name=lbl))
+        marks.sort(key=lambda b: b.time)
+
+    thumb_path = thumbs_dir / f"{stem}.jpg"
+    thumb: Path | None = thumb_path if thumb_path.is_file() else None
+    return dur, marks, thumb
+
+
+def has_echo_clip_sidecars(thumbs_dir: Path, stem: str) -> bool:
+    """Return True if any Echo per-clip sidecar file exists for stem."""
+    if not thumbs_dir.is_dir():
+        return False
+    for suffix in (
+        ".marks.json",
+        ".deaths.json",
+        ".edsound.json",
+        ".project.json",
+        ".card720.jpg",
+        ".scrub.jpg",
+        ".dur",
+        ".jpg",
+    ):
+        if (thumbs_dir / f"{stem}{suffix}").is_file():
+            return True
+    return False
+
+
+def copy_echo_clip_sidecars(
+    src_thumbs_dir: Path,
+    orig_stem: str,
+    dst_thumbs_dir: Path,
+    target_stem: str,
+) -> int:
+    """Hardlink/copy all Echo per-clip sidecars for orig_stem without deleting or overwriting."""
+    if not src_thumbs_dir.is_dir():
+        return 0
+    dst_thumbs_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"{orig_stem}."
+    copied = 0
+    handled_names: set[str] = set()
+
+    # Fast direct lookup for well-known Echo sidecar suffixes
+    for suffix in _ECHO_KNOWN_SIDECAR_SUFFIXES:
+        src = src_thumbs_dir / f"{orig_stem}{suffix}"
+        if src.is_file():
+            handled_names.add(src.name.lower())
+            if _link_or_copy_file(src, dst_thumbs_dir / f"{target_stem}{suffix}"):
+                copied += 1
+
+    # Also catch any extra safe per-clip sidecars (e.g. future Echo extensions)
+    try:
+        entries = list(os.scandir(src_thumbs_dir))
+    except OSError:
+        return copied
+
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        name = entry.name
+        low_name = name.lower()
+        if low_name in handled_names or low_name in _LIBRARY_META_FILES:
+            continue
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(orig_stem) :]
+        low_suffix = suffix.lower()
+        if ".tmp" in low_suffix or low_suffix.endswith(".bak"):
+            continue
+        if not _SAFE_SIDECAR_SUFFIX_RE.fullmatch(low_suffix):
+            continue
+        if _link_or_copy_file(Path(entry.path), dst_thumbs_dir / f"{target_stem}{suffix}"):
+            copied += 1
+
+    return copied
+
+
+def load_existing_echo_clips(
+    echo_dir: Path,
+    seen_paths: set[str],
+    seen_inodes: set[tuple[int, int]],
+    exclude_dirs: list[Path] | None = None,
+) -> tuple[list[ClipRecord], int]:
+    """Scan an existing Echo clips directory and build native ClipRecord entries."""
+    if not echo_dir.is_dir():
+        return [], 0
+
+    thumbs_dir = echo_dir / ".thumbs"
+    meta_map, fav_set = read_echo_library_meta(thumbs_dir)
+    records: list[ClipRecord] = []
+    excludes = [d for d in (exclude_dirs or []) if d is not None]
+
+    for root, dirs, files in os.walk(echo_dir):
+        root_path = Path(root)
+        dirs[:] = [
+            d
+            for d in dirs
+            if not d.startswith(".") and not any(is_same_or_subpath(root_path / d, ex) for ex in excludes)
+        ]
+
+        for fname in files:
+            fp = root_path / fname
+            if fp.suffix.lower() not in _ECHO_VIDEO_EXTS:
+                continue
+            low_name = fname.lower()
+            if ".tmp" in low_name or ".part" in low_name or low_name.endswith(".medal_bak") or ".echo_tmp" in low_name:
+                continue
+            norm = os.path.normcase(os.path.abspath(str(fp)))
+            if norm in seen_paths:
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            ino_key = (st.st_dev, st.st_ino)
+            if st.st_ino != 0 and ino_key in seen_inodes:
+                continue
+
+            seen_paths.add(norm)
+            if st.st_ino != 0:
+                seen_inodes.add(ino_key)
+
+            try:
+                rel_folder = str(fp.parent.resolve().relative_to(echo_dir.resolve())).replace("\\", "/")
+                if rel_folder == ".":
+                    rel_folder = ""
+            except ValueError:
+                rel_folder = ""
+
+            game = rel_folder.split("/")[0] if rel_folder else "Echo"
+            dur, marks, thumb = read_echo_clip_sidecar_info(thumbs_dir, fp.stem)
+            tags, note = meta_map.get(fp.stem, ([], ""))
+
+            records.append(
+                ClipRecord(
+                    content_id=f"echo:{rel_folder}/{fname}".lower(),
+                    source_path=fp,
+                    rel_folder=rel_folder,
+                    game=game,
+                    raw_title=fp.stem,
+                    created_at=int(st.st_mtime),
+                    mtime=st.st_mtime,
+                    size_bytes=st.st_size,
+                    duration=dur,
+                    is_favorited=(fp.stem in fav_set),
+                    tags=list(tags),
+                    bookmarks=marks,
+                    thumbnail_path=thumb,
+                    from_db=False,
+                    source_kind="echo",
+                    echo_source_dir=echo_dir,
+                    note=note,
+                )
+            )
+
+    records.sort(key=lambda r: (r.created_at, r.source_path.name.lower()), reverse=True)
+    return records, len(records)
 
 
 def merge_library_meta(

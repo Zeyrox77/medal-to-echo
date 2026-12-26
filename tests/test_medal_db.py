@@ -177,7 +177,8 @@ class TestMedalDbSelfContained(unittest.TestCase):
                 ffprobe_path=Path("ffprobe"),
                 mode="safe",
             )
-            plans, summary = scan_and_plan(opts, do_probe=False)
+            with patch.dict("os.environ", {"APPDATA": str(root / "AppData")}):
+                plans, summary = scan_and_plan(opts, do_probe=False)
             self.assertFalse(dummy_out.exists())
             self.assertEqual(summary["total"], 5)
             self.assertEqual(summary["games"], ["CS2", "Valorant"])

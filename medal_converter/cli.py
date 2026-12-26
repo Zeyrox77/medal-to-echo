@@ -36,6 +36,8 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--medal-dir", type=Path, default=None, help="Medal clips root folder")
     parser.add_argument("--medal-db", type=Path, default=None, help="Path to Medal SQLite DB (medal-*.db)")
     parser.add_argument("--output-dir", type=Path, default=None, help="Echo output library folder")
+    parser.add_argument("--echo-dir", type=Path, default=None, help="Existing Echo clips folder to port/merge")
+    parser.add_argument("--no-existing-echo", action="store_true", help="Do not merge clips from an existing Echo folder")
     parser.add_argument("--ffmpeg", type=Path, default=None, help="Custom path to ffmpeg executable")
     parser.add_argument("--ffprobe", type=Path, default=None, help="Custom path to ffprobe executable")
     parser.add_argument(
@@ -96,6 +98,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         write_meta=not args.no_meta,
         copy_thumbnails=not args.no_thumbs,
         include_unindexed=True,
+        include_existing_echo=not args.no_existing_echo,
+        existing_echo_dir=args.echo_dir,
         keep_inplace_backup=args.keep_backup,
         faststart=args.faststart,
         max_workers=max(1, min(8, args.workers)),
@@ -103,11 +107,15 @@ def run_cli(argv: list[str] | None = None) -> int:
     )
 
     t0 = time.perf_counter()
-    plans, summary = scan_and_plan(
-        options,
-        progress_cb=lambda d, t, m: print(f"[{d}/{t}] {m}", end="\r", flush=True),
-        do_probe=not args.no_probe,
-    )
+    try:
+        plans, summary = scan_and_plan(
+            options,
+            progress_cb=lambda d, t, m: print(f"[{d}/{t}] {m}", end="\r", flush=True),
+            do_probe=not args.no_probe,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     scan_s = time.perf_counter() - t0
     print()
     print(f"=== Medal → Echo Preview ({scan_s:.2f}s) ===")
@@ -120,6 +128,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         f"(existing: {summary['db_existing']}, missing: {summary['db_missing']}, unindexed: {summary['unindexed']})"
     )
     print(f"Total clips  : {summary['total']}")
+    if summary.get("echo_existing", 0) > 0:
+        print(f"  Existing Echo : {summary['echo_existing']}")
     print(f"  Hardlink   : {summary['hardlink']}")
     print(f"  Remux      : {summary['remux']}")
     print(f"  Synced     : {summary['synced']}")

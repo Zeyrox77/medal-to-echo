@@ -263,6 +263,42 @@ def default_output_dir(medal_dir: Path) -> Path:
     return cand
 
 
+def is_same_or_subpath(child: Path, parent: Path) -> bool:
+    """Return True if child equals parent or lies inside parent (Windows case-insensitive)."""
+    try:
+        nc = os.path.normcase(os.path.abspath(str(child)))
+        np = os.path.normcase(os.path.abspath(str(parent)))
+        if nc == np:
+            return True
+        return os.path.commonpath([nc, np]) == np
+    except (OSError, ValueError):
+        return False
+
+
+def find_existing_echo_clips_dir(
+    echo_settings_path: Path | None,
+    medal_dir: Path,
+    output_dir: Path,
+) -> Path | None:
+    """Return Echo's current clips_dir if it is a separate existing folder to port/merge."""
+    echo_cfg = read_echo_settings(echo_settings_path)
+    clips_dir = echo_cfg.get("clips_dir")
+    if not isinstance(clips_dir, str) or not clips_dir.strip():
+        return None
+    p = Path(clips_dir.strip())
+    if not p.is_dir():
+        return None
+    np = os.path.normcase(os.path.abspath(str(p)))
+    nm = os.path.normcase(os.path.abspath(str(medal_dir)))
+    no = os.path.normcase(os.path.abspath(str(output_dir)))
+    if np == no or is_same_or_subpath(p, output_dir):
+        return None
+    if np == nm:
+        # Scenario B: Echo currently points at Medal's folder; handled directly by load_medal_clips
+        return None
+    return p
+
+
 def same_drive(a: Path, b: Path) -> bool:
     try:
         ra = Path(os.path.abspath(str(a)))
@@ -296,7 +332,7 @@ def format_bytes(num_bytes: int | float) -> str:
     return f"{n:.2f} TB"
 
 
-def running_target_processes(names: tuple[str, ...] = ("Medal.exe", "MedalEncoder.exe", "EchoClip.exe")) -> list[str]:
+def running_target_processes(names: tuple[str, ...] = ("Medal.exe", "MedalEncoder.exe", "EchoClip.exe", "Echo.exe")) -> list[str]:
     if os.name != "nt":
         return []
     targets = {n.lower(): n for n in names}

@@ -53,6 +53,9 @@ class ClipRecord:
     thumbnail_path: Path | None = None
     probed_streams: list[AudioStreamInfo] | None = None
     from_db: bool = True
+    source_kind: str = "medal"  # "medal" | "echo"
+    echo_source_dir: Path | None = None
+    note: str = ""
 
 
 @dataclass
@@ -101,6 +104,8 @@ class ConvertOptions:
     write_meta: bool = True
     copy_thumbnails: bool = True
     include_unindexed: bool = True
+    include_existing_echo: bool = True
+    existing_echo_dir: Path | None = None
     keep_inplace_backup: bool = False
     faststart: bool = False
     max_workers: int = field(default_factory=default_worker_count)

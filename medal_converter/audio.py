@@ -472,6 +472,7 @@ def plan_audio_tracks(
     if not buckets["mix"]:
         buckets["mix"].append((0, ""))
 
+    stream_by_idx = {s.audio_index: s for s in streams}
     slots: list[TrackSlotPlan] = []
     summary_parts: list[str] = []
     slot_to_role = {v: k for k, v in _ROLE_TO_SLOT.items()}
@@ -491,6 +492,19 @@ def plan_audio_tracks(
                 )
             )
             continue
+
+        # Fast preview shortcut: drop known-silent AAC tracks (~2.27 kbps) when a slot has multiple apps
+        if len(items) > 1:
+            active = [
+                (idx, name)
+                for idx, name in items
+                if not (
+                    (s_info := stream_by_idx.get(idx)) is not None
+                    and s_info.codec.lower() == "aac"
+                    and 0 < s_info.bitrate <= _SILENT_AAC_BITRATE_MAX
+                )
+            ]
+            items = active if active else [items[0]]
 
         indices = [x[0] for x in items]
         names = [x[1] for x in items]

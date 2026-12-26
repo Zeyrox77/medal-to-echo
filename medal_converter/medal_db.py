@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import quote
 
+from .echo_meta import has_echo_clip_sidecars, read_echo_clip_sidecar_info, read_echo_library_meta
 from .jsonb import decode_sqlite_jsonb
 from .models import BookmarkInfo, ClipRecord
-from .naming import clean_folder_name, resolve_game_name
+from .naming import _MEDAL_FILENAME_RE, clean_folder_name, resolve_game_name
+from .paths import is_same_or_subpath
 
 _MEDAL_ROOT_MARKERS = {"clips", "edits", "imported", "video-editor", ".thumbnails", "thumbnails"}
+_MEDAL_STD_TOP_DIRS = {"clips", "edits", "imported", "video-editor"}
+_UUID_RENDER_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 
 SKIP_SCAN_DIRS = {
     "databases",
@@ -275,6 +280,7 @@ def load_medal_clips(
     medal_dir: Path,
     medal_db: Path | None,
     include_unindexed: bool = True,
+    exclude_dirs: list[Path] | None = None,
 ) -> tuple[list[ClipRecord], dict[str, int]]:
     """Read Medal DB (strictly read-only) or legacy clips.json, plus optional unindexed files."""
     records: list[ClipRecord] = []
@@ -384,18 +390,35 @@ def load_medal_clips(
         )
 
     if include_unindexed and medal_dir.is_dir():
+        excludes = [d for d in (exclude_dirs or []) if d is not None]
+        medal_thumbs = medal_dir / ".thumbs"
+        echo_meta, echo_favs = read_echo_library_meta(medal_thumbs) if medal_thumbs.is_dir() else ({}, set())
+
         for root, dirs, files in os.walk(medal_dir):
-            rel_root = Path(root).relative_to(medal_dir)
+            root_path = Path(root)
+            rel_root = root_path.relative_to(medal_dir)
             if len(rel_root.parts) == 0:
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_SCAN_DIRS]
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if not d.startswith(".")
+                    and d.lower() not in SKIP_SCAN_DIRS
+                    and not any(is_same_or_subpath(root_path / d, ex) for ex in excludes)
+                ]
             else:
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if not d.startswith(".")
+                    and not any(is_same_or_subpath(root_path / d, ex) for ex in excludes)
+                ]
 
             for fname in files:
-                fp = Path(root) / fname
+                fp = root_path / fname
                 if fp.suffix.lower() not in SCAN_VIDEO_EXTS:
                     continue
-                if ".tmp" in fname.lower() or ".part" in fname.lower() or fname.lower().endswith(".medal_bak"):
+                low_name = fname.lower()
+                if ".tmp" in low_name or ".part" in low_name or low_name.endswith(".medal_bak") or ".echo_tmp" in low_name:
                     continue
                 norm = os.path.normcase(os.path.abspath(str(fp)))
                 if norm in seen_paths:
@@ -404,27 +427,66 @@ def load_medal_clips(
                 stats["unindexed"] += 1
 
                 st = fp.stat()
-                game, is_edit = resolve_game_name(fp, medal_dir, None, cat_map, "", {})
                 rel_folder = str(fp.parent.relative_to(medal_dir)).replace("\\", "/")
                 if rel_folder == ".":
                     rel_folder = ""
+                top_dir = rel_root.parts[0].lower() if rel_root.parts else ""
 
-                records.append(
-                    ClipRecord(
-                        content_id=f"fs:{rel_folder}/{fname}".lower(),
-                        source_path=fp,
-                        rel_folder=rel_folder,
-                        game=game,
-                        raw_title="",
-                        created_at=int(st.st_mtime),
-                        mtime=st.st_mtime,
-                        size_bytes=st.st_size,
-                        duration=0.0,
-                        is_edit=is_edit,
-                        thumbnail_path=_resolve_thumbnail_path(None, fp, medal_dir),
-                        from_db=False,
-                    )
+                is_medal_name = bool(_MEDAL_FILENAME_RE.match(fname))
+                is_uuid_render = bool(_UUID_RENDER_RE.match(fp.stem))
+                has_echo_meta = (
+                    (medal_thumbs.is_dir() and has_echo_clip_sidecars(medal_thumbs, fp.stem))
+                    or fp.stem in echo_meta
+                    or fp.stem in echo_favs
                 )
+
+                if not is_medal_name and not is_uuid_render and (has_echo_meta or top_dir not in _MEDAL_STD_TOP_DIRS):
+                    # Likely recorded natively by Echo while pointing at the Medal folder
+                    dur, marks, echo_thumb = read_echo_clip_sidecar_info(medal_thumbs, fp.stem)
+                    tags, note = echo_meta.get(fp.stem, ([], ""))
+                    game = rel_folder.split("/")[0] if rel_folder else "Clips"
+                    thumb = echo_thumb or _resolve_thumbnail_path(None, fp, medal_dir)
+                    records.append(
+                        ClipRecord(
+                            content_id=f"echo:{rel_folder}/{fname}".lower(),
+                            source_path=fp,
+                            rel_folder=rel_folder,
+                            game=game,
+                            raw_title=fp.stem,
+                            created_at=int(st.st_mtime),
+                            mtime=st.st_mtime,
+                            size_bytes=st.st_size,
+                            duration=dur,
+                            is_edit=False,
+                            is_favorited=(fp.stem in echo_favs),
+                            tags=list(tags),
+                            bookmarks=marks,
+                            thumbnail_path=thumb,
+                            from_db=False,
+                            source_kind="echo",
+                            echo_source_dir=medal_dir,
+                            note=note,
+                        )
+                    )
+                else:
+                    raw_title = fp.stem if (not is_medal_name and not is_uuid_render) else ""
+                    game, is_edit = resolve_game_name(fp, medal_dir, None, cat_map, raw_title, {})
+                    records.append(
+                        ClipRecord(
+                            content_id=f"fs:{rel_folder}/{fname}".lower(),
+                            source_path=fp,
+                            rel_folder=rel_folder,
+                            game=game,
+                            raw_title=raw_title,
+                            created_at=int(st.st_mtime),
+                            mtime=st.st_mtime,
+                            size_bytes=st.st_size,
+                            duration=0.0,
+                            is_edit=is_edit,
+                            thumbnail_path=_resolve_thumbnail_path(None, fp, medal_dir),
+                            from_db=False,
+                        )
+                    )
 
     records.sort(key=lambda r: (r.created_at, r.source_path.name.lower()), reverse=True)
     return records, stats

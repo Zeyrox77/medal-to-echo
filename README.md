@@ -30,6 +30,7 @@ If you simply point Echo at your existing Medal folder, four things break:
 - **Bitrate silence shortcut + single-pass `volumedetect`:** Skips FFmpeg loudness probing entirely for silent Medal AAC tracks (~2.27 kbps) when multiple voice apps exist (e.g. Discord + another voice app).
 - **No redundant `+faststart` double-write by default** (opt-in if you need web streaming).
 - **Instant Echo loading:** Hardlinks Medal's existing `.Thumbnails/*.jpg` directly into Echo's `.thumbs/` folder (`0` extra bytes), so your Echo library loads instantly.
+- **Preserves existing Echo clips:** Automatically detects and merges clips already recorded by Echo (whether in Echo's own separate folder, inside Medal's folder, or already in the output folder) — keeping filenames, `.marks.json`, `.deaths.json`, `.edsound.json`, `.project.json`, thumbnails, tags, notes, and favorites intact with stem-collision protection.
 - **Zero external Python dependencies:** Uses only the Python 3.11+ standard library, including a pure-Python SQLite JSONB decoder for Python 3.11 / older SQLite builds.
 
 ---
@@ -94,6 +95,10 @@ python main.py --cli --convert --keep-backup --workers 6
 
 # Safe read-only mode (leaves Medal originals untouched)
 python main.py --cli --convert --mode safe
+
+# Port/merge from a specific existing Echo clips folder (or skip it)
+python main.py --cli --convert --echo-dir "D:\Echo"
+python main.py --cli --convert --no-existing-echo
 
 # Backup / temp cleanup utilities
 python main.py --cli --restore-backups
