@@ -37,16 +37,27 @@ class TestGuiLayout(unittest.TestCase):
             app = MedalConverterApp(root, auto_scan=False)
             root.update()
 
-            # Verify optimal 0-GB fast defaults
+            # Verify optimal defaults (In-Place + Hardlink with .medal_bak backups ON by default)
             self.assertEqual(app.mode_var.get(), "inplace")
-            self.assertFalse(app.keep_backup_var.get())
+            self.assertTrue(app.keep_backup_var.get())
             self.assertTrue(app.copy_thumbs_var.get())
             self.assertFalse(app.faststart_var.get())
+
+            # Quick backup checkbox toggles with migration mode
+            self.assertEqual(str(app.chk_backup_quick.cget("state")), "normal")
+            self.assertEqual(str(app.chk_backup.cget("state")), "normal")
+            app.mode_var.set("safe")
+            self.assertEqual(str(app.chk_backup_quick.cget("state")), "disabled")
+            self.assertEqual(str(app.chk_backup.cget("state")), "disabled")
+            app.mode_var.set("inplace")
+            self.assertEqual(str(app.chk_backup_quick.cget("state")), "normal")
+            self.assertEqual(str(app.chk_backup.cget("state")), "normal")
 
             # Banner text must never be blank (regression guard for textvariable vs text bug)
             self.assertTrue(app.echo_banner_var.get().strip(), "Echo banner text must not be empty on startup")
 
             self._assert_footer_buttons_visible(root, app, "default-size")
+            self._assert_inside_window(root, app.chk_backup_quick, "chk_backup_quick", "default-size")
             if app.btn_echo_banner.winfo_ismapped():
                 self._assert_inside_window(root, app.btn_echo_banner, "btn_echo_banner", "default-size")
 
@@ -87,6 +98,8 @@ class TestGuiLayout(unittest.TestCase):
             for page in ("clips", "settings", "log", "clips"):
                 app._show_page(page)
                 self._assert_footer_buttons_visible(root, app, f"840x540-{page}")
+                if page == "clips":
+                    self._assert_inside_window(root, app.chk_backup_quick, "chk_backup_quick", "840x540-clips")
                 if page == "clips" and app.btn_echo_banner.winfo_ismapped():
                     self._assert_inside_window(root, app.btn_echo_banner, "btn_echo_banner", "840x540-clips")
 

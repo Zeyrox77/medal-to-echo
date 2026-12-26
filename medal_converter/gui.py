@@ -201,7 +201,7 @@ class MedalConverterApp:
         self.ffmpeg_path = ff
         self.ffprobe_path = fp
 
-        # Space-Saver (~0 GB extra, fast, reusable silent AAC) is the default!
+        # In-Place + Hardlink is the default; .medal_bak backups are ON by default for safety
         self.mode_var = tk.StringVar(value="inplace")
         self.keep_emojis_var = tk.BooleanVar(value=True)
         self.append_date_var = tk.BooleanVar(value=True)
@@ -210,7 +210,7 @@ class MedalConverterApp:
         self.copy_thumbs_var = tk.BooleanVar(value=True)
         self.include_unindexed_var = tk.BooleanVar(value=True)
         self.include_existing_echo_var = tk.BooleanVar(value=True)
-        self.keep_backup_var = tk.BooleanVar(value=False)
+        self.keep_backup_var = tk.BooleanVar(value=True)
         self.faststart_var = tk.BooleanVar(value=False)
         self.workers_var = tk.IntVar(value=default_worker_count())
 
@@ -507,7 +507,7 @@ class MedalConverterApp:
         tk.Label(header_inner, text="Medal → Echo", bg=SIDEBAR, fg=TEXT, font=("Segoe UI", 14, "bold")).pack(side="left")
         tk.Label(
             header_inner,
-            text=f"v{__version__}  ·  Fast 0-GB Lossless Migrator",
+            text=f"v{__version__}  ·  Fast Lossless Clip Migrator",
             bg=SIDEBAR,
             fg=MUTED,
             font=("Segoe UI", 9),
@@ -714,11 +714,13 @@ class MedalConverterApp:
         ms = mode_outer.inner  # type: ignore[attr-defined]
 
         tk.Label(ms, text="Mode:", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(2, 6))
-        ttk.Radiobutton(ms, text="Space-Saver (~0 GB extra)", variable=self.mode_var, value="inplace").pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(ms, text="Safe (Keep originals)", variable=self.mode_var, value="safe").pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(ms, text="In-Place (Hardlink)", variable=self.mode_var, value="inplace").pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(ms, text="Safe (Read-Only)", variable=self.mode_var, value="safe").pack(side="left", padx=(0, 10))
+        self.chk_backup_quick = ttk.Checkbutton(ms, text="Keep backups", variable=self.keep_backup_var)
+        self.chk_backup_quick.pack(side="left", padx=(0, 10))
         ttk.Checkbutton(ms, text="Keep emojis", variable=self.keep_emojis_var).pack(side="left")
 
-        link = tk.Label(ms, text="More Settings →", bg=SURFACE, fg=CYAN, font=("Segoe UI", 8, "bold"), cursor="hand2")
+        link = tk.Label(ms, text="Settings →", bg=SURFACE, fg=CYAN, font=("Segoe UI", 8, "bold"), cursor="hand2")
         link.pack(side="right", padx=(6, 2))
         link.bind("<Button-1>", lambda _e: self._show_page("settings"))
 
@@ -919,15 +921,15 @@ class MedalConverterApp:
         f2 = c2.inner  # type: ignore[attr-defined]
         tk.Label(f2, text="Migration Mode", bg=SURFACE, fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
 
-        ttk.Radiobutton(f2, text="Space-Saver / In-Place + Hardlink (~0 GB extra, Default)", variable=self.mode_var, value="inplace").pack(anchor="w")
+        ttk.Radiobutton(f2, text="Space-Saver / In-Place + Hardlink (Default)", variable=self.mode_var, value="inplace").pack(anchor="w")
         tk.Label(
             f2,
-            text="Atomically remuxes 4/5-track Medal MP4s in-place (close Medal & Echo first) and hardlinks every clip into the Echo output folder — both apps share the exact same disk blocks (~0 GB extra).",
+            text="Atomically remuxes 4/5-track Medal MP4s in-place (close Medal & Echo first) and hardlinks every clip into the Echo output folder — ~0 GB extra once backups are removed.",
             bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), wraplength=680, justify="left", anchor="w",
         ).pack(fill="x", padx=(22, 0), pady=(0, 4))
         self.chk_backup = ttk.Checkbutton(
             f2,
-            text="Keep .medal_bak backups of original MP4s before replacing (uses extra disk space)",
+            text="Keep .medal_bak backups of original MP4s (Recommended — enabled by default; delete after testing to free space)",
             variable=self.keep_backup_var,
         )
         self.chk_backup.pack(anchor="w", padx=(22, 0), pady=(0, 8))
@@ -1072,6 +1074,7 @@ class MedalConverterApp:
     def _on_mode_change(self, replan: bool = True) -> None:
         state = "normal" if self.mode_var.get() == "inplace" else "disabled"
         self.chk_backup.configure(state=state)
+        self.chk_backup_quick.configure(state=state)
         if replan:
             self._replan_live()
 
@@ -1560,10 +1563,18 @@ class MedalConverterApp:
                     if is_test and test_info:
                         messagebox.showinfo("1-Clip Test Result", test_info)
                     elif not is_test:
+                        bak_note = ""
+                        if self.mode_var.get() == "inplace" and self.keep_backup_var.get() and ok > 0:
+                            bak_note = (
+                                "\n\nBackups (.medal_bak) were kept for safety. Once you verify your clips in Echo, "
+                                "you can delete them anytime under Settings & Paths → Backup & Temp File Manager "
+                                "to reclaim disk space."
+                            )
                         messagebox.showinfo(
                             "Migration Complete",
                             f"Completed in {elapsed_s:.1f}s\nSucceeded: {ok}\nSkipped: {skip}\nFailed: {err}\n\n"
-                            "Next step: click 'Switch Echo' at the top, then press U ('Separate audio') in Echo's Editor.",
+                            "Next step: click 'Switch Echo' at the top, then press U ('Separate audio') in Echo's Editor."
+                            f"{bak_note}",
                         )
                     if ok > 0:
                         self.start_scan()

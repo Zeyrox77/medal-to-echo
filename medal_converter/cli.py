@@ -44,9 +44,18 @@ def run_cli(argv: list[str] | None = None) -> int:
         "--mode",
         choices=("inplace", "safe"),
         default="inplace",
-        help="inplace (~0 GB extra, default) or safe (keep Medal files untouched)",
+        help="inplace (default, remux + hardlink with .medal_bak backups on by default) or safe (keep Medal files untouched)",
     )
-    parser.add_argument("--keep-backup", action="store_true", help="Keep .medal_bak backups in inplace mode")
+    parser.add_argument(
+        "--keep-backup",
+        action="store_true",
+        help="Keep .medal_bak backups in inplace mode (enabled by default)",
+    )
+    parser.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Disable .medal_bak backups in inplace mode (uses ~0 GB extra space)",
+    )
     parser.add_argument("--faststart", action="store_true", help="Add MP4 +faststart (slower, web-streaming ready)")
     parser.add_argument("--no-thumbs", action="store_true", help="Do not hardlink Medal thumbnails into Echo")
     parser.add_argument("--strip-emojis", action="store_true", help="Remove emojis from auto-clip titles")
@@ -100,7 +109,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         include_unindexed=True,
         include_existing_echo=not args.no_existing_echo,
         existing_echo_dir=args.echo_dir,
-        keep_inplace_backup=args.keep_backup,
+        keep_inplace_backup=not args.no_backup,
         faststart=args.faststart,
         max_workers=max(1, min(8, args.workers)),
         echo_settings_path=find_echo_settings(),

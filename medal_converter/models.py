@@ -100,7 +100,7 @@ class ConvertOptions:
     output_dir: Path
     ffmpeg_path: Path
     ffprobe_path: Path
-    mode: str = "inplace"  # "inplace" (~0 GB extra, default) | "safe" (read-only originals)
+    mode: str = "inplace"  # "inplace" (default; remux in-place + hardlink, .medal_bak backups on by default) | "safe" (read-only originals)
     keep_emojis: bool = True
     append_date: bool = True
     write_marks: bool = True
@@ -109,7 +109,7 @@ class ConvertOptions:
     include_unindexed: bool = True
     include_existing_echo: bool = True
     existing_echo_dir: Path | None = None
-    keep_inplace_backup: bool = False
+    keep_inplace_backup: bool = True
     faststart: bool = False
     max_workers: int = field(default_factory=default_worker_count)
     echo_settings_path: Path | None = None

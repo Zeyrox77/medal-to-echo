@@ -471,6 +471,7 @@ class TestAudioAndRemux(unittest.TestCase):
                 max_workers=1,
             )
             with patch.dict("os.environ", {"APPDATA": str(root / "AppData")}):
+                self.assertTrue(opts.keep_inplace_backup)
                 plans1, _ = scan_and_plan(opts, do_probe=True)
                 self.assertEqual(len(plans1), 1)
                 self.assertEqual(plans1[0].action, "hardlink")

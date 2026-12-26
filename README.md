@@ -7,7 +7,7 @@
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-stdlib%20only-4ade80)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow)
 
-Losslessly migrate your **Medal.tv** clip library to **Echo (EchoClip)** — preserving **auto-clip titles** (`♠️Ace`, `👊3K`, `🔥4K`), **separated audio tracks** (`Game`, `Discord`, `Mic`, etc.), **kill/event bookmarks**, **thumbnails**, and **collections/tags** in **~0 GB extra disk space** at maximum speed.
+Losslessly migrate your **Medal.tv** clip library to **Echo (EchoClip)** — preserving **auto-clip titles** (`♠️Ace`, `👊3K`, `🔥4K`), **separated audio tracks** (`Game`, `Discord`, `Mic`, etc.), **kill/event bookmarks**, **thumbnails**, and **collections/tags** at maximum speed, with **automatic `.medal_bak` backups enabled by default** (and **~0 GB extra final disk space** once backups are removed).
 
 ---
 
@@ -40,10 +40,29 @@ If you simply point Echo at your existing Medal folder, four things break:
 
 | Mode | Original Medal Files | Extra Disk Space | Best For |
 |---|---|---|---|
-| **Space-Saver / In-Place + Hardlink** *(Default)* | Remuxes 4/5-track MP4s atomically in-place (optional `.medal_bak` backup) | **~0 GB** *(without backups)* | Keeping both Medal & Echo with no duplicate storage |
-| **Safe / Read-Only** | **100% untouched** | Only for 4/5-track remuxed clips (`1/3`-track clips use hardlinks = `0 GB`) | Maximum safety before modifying originals |
+| **Space-Saver / In-Place + Hardlink** *(Default)* | Remuxes 4/5-track Medal MP4s atomically in-place, with **`.medal_bak` backups enabled by default** | Temporarily uses space for backed-up 4/5-track clips; **~0 GB extra** once backups are deleted (or immediately if disabled) | Best balance of safety and keeping both Medal & Echo on the same disk blocks |
+| **Safe / Read-Only** | **100% untouched** | Separate copy only for 4/5-track remuxed clips (`1/3`-track clips use hardlinks = `0 GB`) | Never modifying files inside Medal's folder |
 
-> **Tip:** Close Medal and Echo completely before running Space-Saver mode. You can manage/restore/delete `.medal_bak` backups and stray temp files anytime from **Settings & Paths → Backup & Temp File Manager**.
+> **Tip:** Close Medal and Echo completely before running In-Place mode. You can restore or delete `.medal_bak` backups and clean stray temp files anytime from **Settings & Paths → Backup & Temp File Manager**.
+
+### Backups & Disk Space (Enabled by Default)
+
+Because the default In-Place mode modifies 4/5-track Medal MP4 files directly, **`.medal_bak` backups are enabled by default** to protect your original clips — this is the safest option for everyone.
+
+**Recommended workflow:**
+1. Leave **Keep backups** enabled *(default)*.
+2. Run the migration and verify your clips in **Echo** (and **Medal** if you still use it).
+3. Once everything looks good, click **Delete Backups (Free Space)** under **Settings & Paths → Backup & Temp File Manager** (or run `--clean-backups`) to reclaim the extra disk space — leaving your library at **~0 GB extra**.
+4. If anything doesn't look right, click **Restore Originals (.medal_bak)** (or run `--restore-backups`) to revert every modified file in seconds.
+
+> **Need to save space immediately?** You can uncheck **Keep backups** in the GUI (or pass `--no-backup` in CLI) to avoid creating duplicate `.medal_bak` files and use **~0 GB extra space** right away.
+>
+> **Personal note:** On my own library (~489 clips), migrating directly without backups worked smoothly with zero issues — so backups are **not strictly required**, but keeping them on by default provides an extra safety net with zero risk if you have the temporary disk space.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Backups ON *(Default — Recommended)*** | Safest option; 1-click rollback to untouched original Medal MP4s; clean 1-click deletion after testing | Temporarily duplicates 4/5-track clips on disk until you delete the `.medal_bak` files |
+| **Backups OFF (`--no-backup`)** | **~0 GB extra disk space** immediately from the start; slightly fewer disk writes | No automatic rollback if an original file is ever needed again |
 
 ---
 
@@ -94,11 +113,14 @@ python main.py --cli --scan
 # Convert & verify 1 clip
 python main.py --cli --test-one
 
-# Migrate all clips (default: Space-Saver ~0 GB extra)
+# Migrate all clips (default: In-Place + Hardlink with .medal_bak backups enabled)
 python main.py --cli --convert
 
-# Migrate with optional .medal_bak backups & 6 workers
-python main.py --cli --convert --keep-backup --workers 6
+# Migrate with ~0 GB extra space immediately (disables .medal_bak backups)
+python main.py --cli --convert --no-backup
+
+# Migrate with 6 parallel workers
+python main.py --cli --convert --workers 6
 
 # Safe read-only mode (leaves Medal originals untouched)
 python main.py --cli --convert --mode safe

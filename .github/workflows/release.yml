@@ -83,7 +83,8 @@ jobs:
             > **Note on Windows SmartScreen:** Because this open-source build is unsigned, Windows may show a SmartScreen warning (*"Windows protected your PC"*). Click **More info → Run anyway**. This binary is compiled transparently on GitHub Actions from the source in this tag — verify integrity anytime against **`SHA256SUMS.txt`**.
 
             ### Highlights
-            - **Space-Saver (~0 GB extra) default mode:** Atomically remuxes 4/5-track Medal MP4s in-place and NTFS-hardlinks every clip into your Echo library (`Safe / Read-Only` mode also available).
+            - **Backups enabled by default (`.medal_bak`):** Because In-Place mode modifies 4/5-track Medal MP4s directly, backups of every remuxed original are created automatically by default for safety. Test your clips in Echo, then delete backups in 1 click (*Settings & Paths → Backup & Temp File Manager*) to reclaim disk space — or disable **Keep backups** (`--no-backup`) upfront for **~0 GB extra space**.
+            - **In-Place + Hardlink default mode** (`Safe / Read-Only` mode also available).
             - **Sub-second MP4 box scanner** with single-pass stream-copy remuxing and reusable silent AAC tracks.
             - **Full metadata migration:** Preserves auto-clip titles, 7-track separated audio (`Mix`, `Desktop`, `Mic`, `Game`, `Voice chat: <App>`, `Browser: <App>`, `Music: <App>`), kill/event bookmarks, thumbnails, collections/tags, and favorites.
             - **Existing Echo clip protection:** Automatically detects, merges, and preserves clips already recorded by Echo (including `.edsound.json`, `.project.json`, notes, and stem-collision protection).
