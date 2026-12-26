@@ -35,22 +35,25 @@ from .paths import (
     running_target_processes,
 )
 
-# Modern Midnight Dark Palette
-BG = "#0e1117"
-SIDEBAR = "#121620"
-FOOTER = "#131722"
-SURFACE = "#171c28"
-SURFACE_ALT = "#1f2636"
-ROW_ALT = "#1a202e"
-BORDER = "#262e40"
-ACCENT = "#6c8cff"
-ACCENT_HOVER = "#86a1ff"
+# Refined Obsidian Dark Palette
+BG = "#0b0f17"
+SIDEBAR = "#0f141f"
+FOOTER = "#101521"
+SURFACE = "#141b29"
+SURFACE_ALT = "#1b2436"
+ROW_ALT = "#171f30"
+BORDER = "#243047"
+ACCENT = "#5b82ff"
+ACCENT_HOVER = "#789aff"
 CYAN = "#38bdf8"
-SUCCESS = "#4ade80"
+SUCCESS = "#34d399"
+SUCCESS_BG = "#0f2922"
+SUCCESS_BORDER = "#1f5c49"
 WARNING = "#fbbf24"
 DANGER = "#f87171"
-TEXT = "#e8ecf4"
-MUTED = "#94a3b8"
+TEXT = "#eef2f9"
+TEXT_SYNCED = "#c6e8d4"
+MUTED = "#8896b0"
 
 
 def _enable_dpi_awareness() -> None:
@@ -120,19 +123,21 @@ def _fmt_duration(seconds: float) -> str:
 def _action_label(plan_or_action: ClipPlan | str) -> str:
     if isinstance(plan_or_action, ClipPlan):
         action = plan_or_action.action
+        if action == "skip_synced":
+            return "✓ Synced" if plan_or_action.is_hardlinked else "✓ Synced (Copy)"
         if plan_or_action.clip.source_kind == "echo":
             if action == "hardlink":
-                return "Echo Link"
+                return "★ Echo Link"
             if action == "copy":
-                return "Echo Copy"
+                return "★ Echo Copy"
     else:
         action = plan_or_action
     return {
-        "hardlink": "Hardlink",
-        "copy": "Copy",
-        "remux_copy": "Remux",
-        "remux_inplace_hardlink": "In-Place",
-        "skip_synced": "Synced",
+        "hardlink": "● Hardlink",
+        "copy": "● Copy",
+        "remux_copy": "● Remux",
+        "remux_inplace_hardlink": "● In-Place",
+        "skip_synced": "✓ Synced",
     }.get(action, action)
 
 
@@ -142,10 +147,22 @@ def _open_folder(path: Path) -> None:
         os.startfile(str(path))  # type: ignore[attr-defined]
 
 
-def _make_card(parent: tk.Misc, padding: int = 10, bg: str = SURFACE, border: str = BORDER) -> tk.Frame:
+def _make_card(
+    parent: tk.Misc,
+    padding: int = 10,
+    bg: str = SURFACE,
+    border: str = BORDER,
+    top_accent: str | None = None,
+) -> tk.Frame:
     outer = tk.Frame(parent, bg=border, bd=0, highlightthickness=0)
-    inner = tk.Frame(outer, bg=bg, bd=0, padx=padding, pady=padding)
-    inner.pack(fill="both", expand=True, padx=1, pady=1)
+    shell = tk.Frame(outer, bg=bg, bd=0)
+    shell.pack(fill="both", expand=True, padx=1, pady=1)
+    if top_accent:
+        accent_bar = tk.Frame(shell, bg=top_accent, height=2, bd=0, highlightthickness=0)
+        accent_bar.pack(side="top", fill="x")
+        outer.accent_bar = accent_bar  # type: ignore[attr-defined]
+    inner = tk.Frame(shell, bg=bg, bd=0, padx=padding, pady=padding)
+    inner.pack(fill="both", expand=True)
     outer.inner = inner  # type: ignore[attr-defined]
     return outer
 
@@ -216,19 +233,19 @@ class MedalConverterApp:
         self.sort_col: str = ""
         self.sort_rev: bool = False
         self._active_page: str = "clips"
-        self._details_open: bool = True
+        self._details_open: bool = False
 
         self._busy = False
         self._cancel_event = threading.Event()
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
 
         self._headings = {
-            "status": ("Action", 82),
+            "status": ("Status", 104),
             "game": ("Game", 120),
             "title": ("New Echo Title", 240),
             "audio": ("Audio Tracks", 185),
-            "marks": ("Marks", 50),
-            "size": ("Size", 70),
+            "marks": ("Marks", 52),
+            "size": ("Size", 74),
         }
 
         self._setup_styles()
@@ -236,6 +253,7 @@ class MedalConverterApp:
         self._show_page("clips")
         self._update_status_indicators()
         self._update_title_preview()
+        self._draw_sync_meter()
         self._draw_disk_meter()
         self._on_mode_change(replan=False)
 
@@ -281,9 +299,11 @@ class MedalConverterApp:
             fieldbackground=SURFACE_ALT,
             foreground=TEXT,
             insertcolor=TEXT,
+            borderwidth=1,
             bordercolor=BORDER,
-            lightcolor=BORDER,
-            darkcolor=BORDER,
+            lightcolor=SURFACE_ALT,
+            darkcolor=SURFACE_ALT,
+            focuscolor=ACCENT,
             padding=4,
         )
         style.configure(
@@ -291,7 +311,11 @@ class MedalConverterApp:
             fieldbackground=SURFACE_ALT,
             foreground=TEXT,
             arrowcolor=TEXT,
+            borderwidth=1,
             bordercolor=BORDER,
+            lightcolor=SURFACE_ALT,
+            darkcolor=SURFACE_ALT,
+            focuscolor=ACCENT,
             padding=3,
         )
         style.configure(
@@ -299,8 +323,12 @@ class MedalConverterApp:
             fieldbackground=SURFACE_ALT,
             background=SURFACE_ALT,
             foreground=TEXT,
-            arrowcolor=TEXT,
+            arrowcolor=MUTED,
+            borderwidth=1,
             bordercolor=BORDER,
+            lightcolor=SURFACE_ALT,
+            darkcolor=SURFACE_ALT,
+            focuscolor=ACCENT,
             padding=4,
         )
         style.map(
@@ -309,6 +337,7 @@ class MedalConverterApp:
             foreground=[("readonly", TEXT)],
             selectbackground=[("readonly", SURFACE_ALT)],
             selectforeground=[("readonly", TEXT)],
+            bordercolor=[("focus", ACCENT), ("active", "#364766")],
         )
 
         style.configure(
@@ -378,6 +407,22 @@ class MedalConverterApp:
         style.map("Outline.TButton", background=[("active", "#1b2e40"), ("disabled", FOOTER)], foreground=[("disabled", "#566075")])
 
         style.configure(
+            "Success.TButton",
+            background="#14382c",
+            foreground="#6ee7b7",
+            bordercolor=SUCCESS_BORDER,
+            lightcolor=SUCCESS_BORDER,
+            darkcolor=SUCCESS_BORDER,
+            padding=(12, 5),
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Success.TButton",
+            background=[("active", "#1a4738"), ("disabled", "#142722")],
+            foreground=[("disabled", "#5f8c7a")],
+        )
+
+        style.configure(
             "Danger.TButton",
             background="#3a1d24",
             foreground=DANGER,
@@ -387,28 +432,68 @@ class MedalConverterApp:
         )
         style.map("Danger.TButton", background=[("active", "#4f2530"), ("disabled", FOOTER)], foreground=[("disabled", "#566075")])
 
+        # Remove harsh white outer border drawn by clam around Treeview
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         style.configure(
             "Treeview",
             background=SURFACE,
             fieldbackground=SURFACE,
             foreground=TEXT,
-            rowheight=24,
+            rowheight=27,
             borderwidth=0,
+            relief="flat",
             font=("Segoe UI", 9),
         )
         style.configure(
             "Treeview.Heading",
             background=SURFACE_ALT,
             foreground=TEXT,
+            bordercolor=SURFACE_ALT,
+            lightcolor=SURFACE_ALT,
+            darkcolor=SURFACE_ALT,
             font=("Segoe UI", 9, "bold"),
             relief="flat",
-            padding=(6, 5),
+            padding=(8, 6),
         )
-        style.map("Treeview", background=[("selected", "#2e4175")], foreground=[("selected", "#ffffff")])
-        style.map("Treeview.Heading", background=[("active", "#2a3349")])
+        style.map("Treeview", background=[("selected", "#263b6e")], foreground=[("selected", "#ffffff")])
+        style.map("Treeview.Heading", background=[("active", "#26324a")])
 
-        style.configure("TScrollbar", background=SURFACE_ALT, troughcolor=SURFACE, bordercolor=SURFACE, arrowcolor=MUTED)
-        style.configure("Accent.Horizontal.TProgressbar", troughcolor=SURFACE_ALT, background=ACCENT, borderwidth=0, thickness=6)
+        style.configure(
+            "TScrollbar",
+            background="#2a3650",
+            troughcolor=SURFACE,
+            bordercolor=SURFACE,
+            lightcolor=SURFACE,
+            darkcolor=SURFACE,
+            arrowcolor=MUTED,
+            gripcount=0,
+        )
+        style.map("TScrollbar", background=[("active", "#3a4b6e")])
+
+        style.configure(
+            "Accent.Horizontal.TProgressbar",
+            troughcolor=SURFACE_ALT,
+            background=ACCENT,
+            bordercolor=SURFACE_ALT,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+            pbarrelief="flat",
+            troughrelief="flat",
+            borderwidth=0,
+            thickness=5,
+        )
+        style.configure(
+            "Success.Horizontal.TProgressbar",
+            troughcolor=SURFACE_ALT,
+            background=SUCCESS,
+            bordercolor=SURFACE_ALT,
+            lightcolor=SUCCESS,
+            darkcolor=SUCCESS,
+            pbarrelief="flat",
+            troughrelief="flat",
+            borderwidth=0,
+            thickness=5,
+        )
 
     def _build_ui(self) -> None:
         # 1. TOP HEADER (packed FIRST so it never clips)
@@ -489,9 +574,9 @@ class MedalConverterApp:
 
         self._nav_items: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
         for key, label in (
-            ("clips", "Clips & Migrate"),
-            ("settings", "Settings & Paths"),
-            ("log", "Log & Guide"),
+            ("clips", "◈  Clips & Migrate"),
+            ("settings", "⚙  Settings & Paths"),
+            ("log", "≡  Log & Guide"),
         ):
             row = tk.Frame(nav_holder, bg=SIDEBAR, cursor="hand2", height=36)
             row.pack(fill="x", padx=8, pady=2)
@@ -514,6 +599,7 @@ class MedalConverterApp:
         self.dot_ff, self.lbl_ff = self._add_status_line(sc, "FFmpeg")
         self.btn_locate_ff_side = ttk.Button(sc, text="Locate FFmpeg…", style="Small.TButton", command=self._locate_ffmpeg)
         self.dot_echo, self.lbl_echo = self._add_status_line(sc, "Echo")
+        self.dot_sync, self.lbl_sync = self._add_status_line(sc, "Library")
         self.dot_bak, self.lbl_bak = self._add_status_line(sc, "Backups")
         self.lbl_bak.configure(cursor="hand2")
         self.lbl_bak.bind("<Button-1>", lambda _e: self._show_page("settings"))
@@ -583,18 +669,35 @@ class MedalConverterApp:
         self.btn_echo_banner = ttk.Button(bn, text="Switch Echo", style="Banner.TButton", command=self._switch_echo_dir)
         self.btn_echo_banner.pack(side="right", padx=(6, 0))
 
-        # 4 Compact Stat Cards
+        # 4 Compact Dashboard Stat Cards (with 2px top accent bars & live meters)
         stats_row = tk.Frame(page, bg=BG)
         stats_row.pack(fill="x", pady=(0, 8))
         for i in range(4):
             stats_row.columnconfigure(i, weight=1, uniform="stat")
 
-        self.stat_total_val, self.stat_total_sub = self._make_stat_card(stats_row, 0, "CLIPS FOUND", "—", "Scanning…", TEXT)
-        self.stat_remux_val, self.stat_remux_sub = self._make_stat_card(stats_row, 1, "7-TRACK REMUX", "—", "Game · Voice · Mic", WARNING)
-        self.stat_link_val, self.stat_link_sub = self._make_stat_card(stats_row, 2, "HARDLINKS", "—", "0 GB extra space", SUCCESS)
+        mig_outer = _make_card(stats_row, padding=8, top_accent=ACCENT)
+        mig_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.stat_total_accent = mig_outer.accent_bar  # type: ignore[attr-defined]
+        mg = mig_outer.inner  # type: ignore[attr-defined]
+        tk.Label(mg, text="MIGRATION", bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+        self.stat_total_val = tk.Label(mg, text="—", bg=SURFACE, fg=TEXT, font=("Segoe UI", 12, "bold"), anchor="w")
+        self.stat_total_val.pack(fill="x", pady=(1, 1))
+        self.stat_total_sub = tk.Label(mg, text="Scanning…", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w")
+        self.stat_total_sub.pack(fill="x")
+        self.sync_canvas = tk.Canvas(mg, height=4, bg=SURFACE_ALT, highlightthickness=0, bd=0)
+        self.sync_canvas.pack(fill="x", pady=(3, 0))
+        self.sync_canvas.bind("<Configure>", lambda _e: self._draw_sync_meter())
 
-        space_outer = _make_card(stats_row, padding=8)
+        self.stat_remux_val, self.stat_remux_sub, self.stat_remux_accent = self._make_stat_card(
+            stats_row, 1, "7-TRACK AUDIO", "—", "Game · Voice · Mic", CYAN, top_accent=CYAN
+        )
+        self.stat_link_val, self.stat_link_sub, _link_accent = self._make_stat_card(
+            stats_row, 2, "HARDLINKS", "—", "0 GB extra space", SUCCESS, top_accent=SUCCESS
+        )
+
+        space_outer = _make_card(stats_row, padding=8, top_accent=CYAN)
         space_outer.grid(row=0, column=3, sticky="nsew", padx=(4, 0))
+        self.stat_space_accent = space_outer.accent_bar  # type: ignore[attr-defined]
         sp = space_outer.inner  # type: ignore[attr-defined]
         tk.Label(sp, text="EXTRA SPACE", bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
         self.stat_space_val = tk.Label(sp, text="—", bg=SURFACE, fg=CYAN, font=("Segoe UI", 12, "bold"), anchor="w")
@@ -653,7 +756,7 @@ class MedalConverterApp:
         drawer_hdr.pack(fill="x")
         self.drawer_toggle = tk.Label(
             drawer_hdr,
-            text="▾ Selected Clip Details",
+            text="▸ Selected Clip Details",
             bg=SURFACE,
             fg=TEXT,
             font=("Segoe UI", 8, "bold"),
@@ -663,7 +766,7 @@ class MedalConverterApp:
         self.drawer_toggle.bind("<Button-1>", lambda _e: self._toggle_details())
         self.drawer_hint = tk.Label(
             drawer_hdr,
-            text="Select a clip to inspect paths, tracks & bookmarks",
+            text="Click a clip to inspect paths, tracks & bookmarks",
             bg=SURFACE,
             fg=MUTED,
             font=("Segoe UI", 8),
@@ -671,7 +774,7 @@ class MedalConverterApp:
         self.drawer_hint.pack(side="right")
 
         self.detail_body = tk.Frame(self.drawer_inner, bg=SURFACE)
-        self.detail_body.pack(fill="x", pady=(4, 0))
+        # Collapsed by default so the clip table has maximum breathing room
         self.detail_text = tk.Text(
             self.detail_body,
             height=4,
@@ -713,8 +816,8 @@ class MedalConverterApp:
         self.tree.tag_configure("hardlink_odd", background=ROW_ALT, foreground=TEXT)
         self.tree.tag_configure("echo_even", background=SURFACE, foreground=CYAN)
         self.tree.tag_configure("echo_odd", background=ROW_ALT, foreground=CYAN)
-        self.tree.tag_configure("synced_even", background=SURFACE, foreground=SUCCESS)
-        self.tree.tag_configure("synced_odd", background=ROW_ALT, foreground=SUCCESS)
+        self.tree.tag_configure("synced_even", background=SURFACE, foreground=TEXT_SYNCED)
+        self.tree.tag_configure("synced_odd", background=ROW_ALT, foreground=TEXT_SYNCED)
         self.tree.tag_configure("warn_even", background=SURFACE, foreground=DANGER)
         self.tree.tag_configure("warn_odd", background=ROW_ALT, foreground=DANGER)
 
@@ -750,17 +853,19 @@ class MedalConverterApp:
         val: str,
         sub: str,
         color: str,
-    ) -> tuple[tk.Label, tk.Label]:
-        outer = _make_card(parent, padding=8)
+        top_accent: str | None = None,
+    ) -> tuple[tk.Label, tk.Label, tk.Frame | None]:
+        outer = _make_card(parent, padding=8, top_accent=top_accent)
         padx = (0, 4) if col == 0 else ((4, 0) if col == 3 else (4, 4))
         outer.grid(row=0, column=col, sticky="nsew", padx=padx)
         inner = outer.inner  # type: ignore[attr-defined]
+        accent_bar = getattr(outer, "accent_bar", None)
         tk.Label(inner, text=title, bg=SURFACE, fg=MUTED, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
         v_lbl = tk.Label(inner, text=val, bg=SURFACE, fg=color, font=("Segoe UI", 12, "bold"), anchor="w")
         v_lbl.pack(fill="x", pady=(1, 1))
         s_lbl = tk.Label(inner, text=sub, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8), anchor="w")
         s_lbl.pack(fill="x")
-        return v_lbl, s_lbl
+        return v_lbl, s_lbl, accent_bar
 
     def _toggle_details(self) -> None:
         self._details_open = not self._details_open
@@ -1121,20 +1226,53 @@ class MedalConverterApp:
         has_bak = settings_backup_path(self.echo_settings_path).is_file()
 
         connected = bool(cur_clips and out_str and _norm_path_str(cur_clips) == _norm_path_str(out_str))
-        if connected:
-            bg, border = "#122620", "#1f5440"
-            self.echo_banner_dot.configure(fg=SUCCESS, bg=bg)
-            self.echo_banner_lbl.configure(text=f"Echo connected to: {cur_clips}", bg=bg, fg=SUCCESS)
+        total = int(self.summary.get("total", 0)) if self.summary else 0
+        pending = int(self.summary.get("pending", max(0, total - int(self.summary.get("synced", 0))))) if self.summary else 0
+
+        if total > 0 and pending == 0 and connected:
+            bg, border = SUCCESS_BG, SUCCESS_BORDER
+            self.echo_banner_dot.configure(text="✓", fg=SUCCESS, bg=bg)
+            self.echo_banner_var.set(f"All {total} clips migrated & synced  ·  Echo connected to {cur_clips}")
+            self.echo_banner_lbl.configure(bg=bg, fg="#bbf7d0")
+            self.btn_echo_banner.pack_forget()
+            if has_bak:
+                self.btn_echo_banner_restore.pack(side="right")
+            else:
+                self.btn_echo_banner_restore.pack_forget()
+        elif total > 0 and pending == 0 and not connected:
+            bg, border = "#102333", "#225073"
+            self.echo_banner_dot.configure(text="✓", fg=CYAN, bg=bg)
+            self.echo_banner_var.set(f"All {total} clips ready  ·  Switch Echo to {out_str}")
+            self.echo_banner_lbl.configure(bg=bg, fg=TEXT)
+            self.btn_echo_banner.configure(text=f"Switch Echo → {out_name}")
+            if has_bak:
+                self.btn_echo_banner_restore.pack(side="right", padx=(5, 0))
+            else:
+                self.btn_echo_banner_restore.pack_forget()
+            self.btn_echo_banner.pack(side="right", padx=(6, 0))
+        elif connected:
+            bg, border = "#152036", "#2b416b"
+            self.echo_banner_dot.configure(text="●", fg=WARNING if pending > 0 else SUCCESS, bg=bg)
+            if pending > 0:
+                self.echo_banner_var.set(f"{pending} new clip(s) pending  ·  Echo connected to {cur_clips}")
+                self.echo_banner_lbl.configure(bg=bg, fg=TEXT)
+            else:
+                self.echo_banner_var.set(f"Echo connected to: {cur_clips}")
+                self.echo_banner_lbl.configure(bg=bg, fg=SUCCESS)
             self.btn_echo_banner.pack_forget()
             if has_bak:
                 self.btn_echo_banner_restore.pack(side="right")
             else:
                 self.btn_echo_banner_restore.pack_forget()
         else:
-            bg, border = "#182132", "#2d4061"
+            bg, border = "#152036", "#2b416b"
             cur_display = cur_clips if cur_clips else "Not configured"
-            self.echo_banner_dot.configure(fg=WARNING, bg=bg)
-            self.echo_banner_lbl.configure(text=f"Echo currently reads: {cur_display}", bg=bg, fg=TEXT)
+            self.echo_banner_dot.configure(text="●", fg=WARNING, bg=bg)
+            if pending > 0:
+                self.echo_banner_var.set(f"{pending} clip(s) ready to migrate  ·  Echo reads: {cur_display}")
+            else:
+                self.echo_banner_var.set(f"Echo currently reads: {cur_display}")
+            self.echo_banner_lbl.configure(bg=bg, fg=TEXT)
             self.btn_echo_banner.configure(text=f"Switch Echo → {out_name}")
             if has_bak:
                 self.btn_echo_banner_restore.pack(side="right", padx=(5, 0))
@@ -1206,6 +1344,23 @@ class MedalConverterApp:
         self._update_echo_banner()
         self._refresh_backup_status()
 
+    def _draw_sync_meter(self) -> None:
+        w = max(1, self.sync_canvas.winfo_width())
+        h = max(1, self.sync_canvas.winfo_height())
+        self.sync_canvas.delete("all")
+        self.sync_canvas.create_rectangle(0, 0, w, h, fill=SURFACE_ALT, outline="")
+        if not self.summary:
+            return
+        total = int(self.summary.get("total", 0))
+        synced = int(self.summary.get("synced", 0))
+        if total <= 0:
+            return
+        ratio = min(1.0, max(0.0, synced / total))
+        col = SUCCESS if synced >= total else ACCENT
+        bar_w = max(3 if synced > 0 else 0, int(w * ratio))
+        if bar_w > 0:
+            self.sync_canvas.create_rectangle(0, 0, bar_w, h, fill=col, outline="")
+
     def _draw_disk_meter(self) -> None:
         w = max(1, self.disk_canvas.winfo_width())
         h = max(1, self.disk_canvas.winfo_height())
@@ -1214,17 +1369,42 @@ class MedalConverterApp:
 
         if not self.summary:
             return
-        extra = int(self.summary.get("estimated_extra_bytes", 0))
-        free = int(self.summary.get("free_bytes", 0))
+        s = self.summary
+        total = int(s.get("total", 0))
+        pending = int(s.get("pending", max(0, total - int(s.get("synced", 0)))))
+        free = int(s.get("free_bytes", 0))
+
+        if pending == 0:
+            used_extra = int(s.get("actual_extra_bytes", 0))
+            lib_bytes = int(s.get("library_bytes", 0))
+            if used_extra == 0:
+                self.stat_space_val.configure(text="0 B extra", fg=SUCCESS)
+                self.stat_space_accent.configure(bg=SUCCESS)
+                if total > 0:
+                    self.disk_canvas.create_rectangle(0, 0, w, h, fill=SUCCESS, outline="")
+            else:
+                ratio = min(1.0, used_extra / max(1, free)) if free > 0 else 0.0
+                col = WARNING if used_extra <= free or free <= 0 else DANGER
+                self.stat_space_val.configure(text=f"{format_bytes(used_extra)} copies", fg=col)
+                self.stat_space_accent.configure(bg=col)
+                bar_w = max(3, int(w * ratio))
+                self.disk_canvas.create_rectangle(0, 0, bar_w, h, fill=col, outline="")
+            free_txt = format_bytes(free) if free > 0 else "unknown"
+            self.stat_space_sub.configure(text=f"{format_bytes(lib_bytes)} library · {free_txt} free")
+            return
+
+        extra = int(s.get("estimated_extra_bytes", 0))
         if free <= 0:
-            self.stat_space_val.configure(text=format_bytes(extra), fg=MUTED)
+            self.stat_space_val.configure(text=f"+{format_bytes(extra)}" if extra > 0 else "0 B", fg=MUTED)
             self.stat_space_sub.configure(text="Free: unknown")
+            self.stat_space_accent.configure(bg=CYAN)
             return
 
         ratio = min(1.0, extra / max(1, free))
         col = DANGER if extra > free else (WARNING if ratio > 0.75 else SUCCESS)
-        self.stat_space_val.configure(text=format_bytes(extra), fg=col)
+        self.stat_space_val.configure(text=f"+{format_bytes(extra)}" if extra > 0 else "0 B", fg=col)
         self.stat_space_sub.configure(text=f"Free: {format_bytes(free)} ({ratio * 100:.0f}%)")
+        self.stat_space_accent.configure(bg=col)
         bar_w = max(3 if extra > 0 else 0, int(w * ratio))
         if bar_w > 0:
             self.disk_canvas.create_rectangle(0, 0, bar_w, h, fill=col, outline="")
@@ -1233,26 +1413,75 @@ class MedalConverterApp:
         if not self.summary:
             return
         s = self.summary
-        self.stat_total_val.configure(text=str(s["total"]))
+        total = int(s.get("total", 0))
+        synced = int(s.get("synced", 0))
+        pending = int(s.get("pending", max(0, total - synced)))
+        games_n = len(s.get("games") or [])
+        marks_n = int(s.get("with_bookmarks", 0))
         echo_n = int(s.get("echo_existing", 0))
-        if echo_n > 0:
-            medal_n = max(0, s["total"] - echo_n)
-            self.stat_total_sub.configure(text=f"{medal_n} Medal + {echo_n} Echo · {len(s['games'])} games")
-        else:
-            self.stat_total_sub.configure(text=f"{len(s['games'])} games · {s['with_bookmarks']} w/ marks")
-        self.stat_remux_val.configure(text=str(s["remux"]))
-        self.stat_remux_sub.configure(text=f"Synced: {s['synced']}")
-        self.stat_link_val.configure(text=str(s["hardlink"]))
+        remux_n = int(s.get("remux", 0))
+        e7_synced = int(s.get("echo_7track_synced", 0))
+        e7_total = int(s.get("echo_7track_total", remux_n))
+        hl_total = int(s.get("hardlink_total", s.get("hardlink", 0)))
+        saved_bytes = int(s.get("saved_bytes", 0))
+        planned_saved = int(s.get("planned_saved_bytes", 0))
         copy_n = int(s.get("copy", 0))
-        if copy_n > 0:
-            self.stat_link_sub.configure(text=f"{copy_n} cross-drive copy")
+
+        # Card 1: MIGRATION
+        self.stat_total_val.configure(text=f"{synced} / {total}", fg=SUCCESS if (total > 0 and pending == 0) else TEXT)
+        self.stat_total_accent.configure(bg=SUCCESS if (total > 0 and pending == 0) else ACCENT)
+        if total > 0 and pending == 0:
+            self.stat_total_sub.configure(text=f"✓ All synced · {games_n} games · {marks_n} marks", fg=SUCCESS)
+        elif echo_n > 0:
+            medal_n = max(0, total - echo_n)
+            self.stat_total_sub.configure(text=f"{pending} pending · {medal_n} Medal + {echo_n} Echo", fg=MUTED)
         else:
-            self.stat_link_sub.configure(text="0 GB extra space" if not s["cross_drive"] else "Cross-drive copy")
+            self.stat_total_sub.configure(text=f"{pending} pending · {games_n} games", fg=MUTED)
+        self._draw_sync_meter()
+
+        # Card 2: 7-TRACK AUDIO
+        if remux_n > 0:
+            self.stat_remux_val.configure(text=f"{remux_n} to remux", fg=WARNING)
+            self.stat_remux_sub.configure(text=f"{e7_synced} already 7-track", fg=MUTED)
+            if self.stat_remux_accent is not None:
+                self.stat_remux_accent.configure(bg=WARNING)
+        else:
+            native_other = max(0, total - e7_total)
+            self.stat_remux_val.configure(text=f"{e7_total} ready", fg=CYAN)
+            self.stat_remux_sub.configure(text=f"0 pending · {native_other} native 1/3-track", fg=MUTED)
+            if self.stat_remux_accent is not None:
+                self.stat_remux_accent.configure(bg=CYAN)
+
+        # Card 3: HARDLINKS
+        self.stat_link_val.configure(text=str(hl_total), fg=SUCCESS if hl_total > 0 else MUTED)
+        if saved_bytes > 0:
+            self.stat_link_sub.configure(text=f"{format_bytes(saved_bytes)} shared (0 B dupes)", fg=MUTED)
+        elif planned_saved > 0:
+            self.stat_link_sub.configure(text=f"{format_bytes(planned_saved)} saved via links", fg=MUTED)
+        elif copy_n > 0:
+            self.stat_link_sub.configure(text=f"{copy_n} cross-drive copy", fg=MUTED)
+        else:
+            self.stat_link_sub.configure(text="0 GB extra space", fg=MUTED)
+
+        # Card 4: EXTRA SPACE
         self._draw_disk_meter()
 
-        pending = max(0, s["total"] - s["synced"])
-        self.btn_convert.configure(text=f"Convert All ({pending})" if pending > 0 else "Convert All")
-        self.footer_right_var.set(f"{s['total']} clips · {pending} pending")
+        # Sidebar Library Status Line
+        if total > 0 and pending == 0:
+            self.dot_sync.configure(fg=SUCCESS)
+            self.lbl_sync.configure(text="All Synced", fg=SUCCESS)
+            self.btn_convert.configure(text="✓ All Synced", style="Success.TButton")
+            self.progress.configure(style="Success.Horizontal.TProgressbar", maximum=1, value=1)
+            self.footer_right_var.set(f"✓ {total} / {total} synced")
+        else:
+            self.dot_sync.configure(fg=WARNING if pending > 0 else MUTED)
+            self.lbl_sync.configure(text=f"{pending} pending" if total > 0 else "—", fg=WARNING if pending > 0 else MUTED)
+            self.btn_convert.configure(text=f"Convert All ({pending})" if pending > 0 else "Convert All", style="Primary.TButton")
+            if not self._busy:
+                self.progress.configure(style="Accent.Horizontal.TProgressbar", value=0)
+            self.footer_right_var.set(f"{synced}/{total} synced · {pending} pending")
+
+        self._update_echo_banner()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -1315,7 +1544,11 @@ class MedalConverterApp:
                         f"({self.summary['remux']} remux, {self.summary['hardlink']} hardlink, "
                         f"{self.summary['synced']} synced, {self.summary['with_bookmarks']} with bookmarks)."
                     )
-                    self.status_text_var.set(f"Scan complete ({scan_s:.2f}s) — preview ready.")
+                    self.status_text_var.set(
+                        f"Scan complete ({scan_s:.2f}s) — all {self.summary['total']} clips synced & ready."
+                        if self.summary.get("pending", 0) == 0 and self.summary.get("total", 0) > 0
+                        else f"Scan complete ({scan_s:.2f}s) — preview ready."
+                    )
                 elif kind == "convert_done":
                     results, is_test, test_info, elapsed_s = item[1], item[2], item[3], item[4]
                     self._set_busy(False)
@@ -1480,6 +1713,8 @@ class MedalConverterApp:
         plan = self.plan_by_iid.get(sel[0])
         if not plan:
             return
+        if not self._details_open:
+            self._toggle_details()
         c = plan.clip
         self.drawer_hint.configure(text=f"{c.source_path.name}  ·  {_fmt_duration(c.duration)}  ·  {format_bytes(c.size_bytes)}")
 
@@ -1594,7 +1829,10 @@ class MedalConverterApp:
 
         pending = [p for p in self.plans if p.action != "skip_synced"]
         if not pending:
-            messagebox.showinfo("All Caught Up", "Every clip is already synced.")
+            messagebox.showinfo(
+                "All Synced",
+                f"All {len(self.plans)} clips are already converted and synced in Echo!",
+            )
             return
 
         if not self._warn_running_processes(require_closed_for_inplace=options.mode == "inplace"):

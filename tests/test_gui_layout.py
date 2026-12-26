@@ -43,9 +43,44 @@ class TestGuiLayout(unittest.TestCase):
             self.assertTrue(app.copy_thumbs_var.get())
             self.assertFalse(app.faststart_var.get())
 
+            # Banner text must never be blank (regression guard for textvariable vs text bug)
+            self.assertTrue(app.echo_banner_var.get().strip(), "Echo banner text must not be empty on startup")
+
             self._assert_footer_buttons_visible(root, app, "default-size")
             if app.btn_echo_banner.winfo_ismapped():
                 self._assert_inside_window(root, app.btn_echo_banner, "btn_echo_banner", "default-size")
+
+            # Verify realistic all-synced summary renders active hardlink/audio/space stats
+            app.summary = {
+                "total": 10,
+                "synced": 10,
+                "pending": 0,
+                "remux": 0,
+                "hardlink": 0,
+                "copy": 0,
+                "synced_hardlink": 10,
+                "synced_copy": 0,
+                "hardlink_total": 10,
+                "echo_7track_synced": 8,
+                "echo_7track_total": 8,
+                "saved_bytes": 5_000_000_000,
+                "planned_saved_bytes": 0,
+                "actual_extra_bytes": 0,
+                "library_bytes": 5_000_000_000,
+                "estimated_extra_bytes": 0,
+                "free_bytes": 50_000_000_000,
+                "cross_drive": False,
+                "games": ["Valorant"],
+                "with_bookmarks": 7,
+                "echo_existing": 0,
+            }
+            app._update_stat_cards()
+            self.assertEqual(app.stat_total_val.cget("text"), "10 / 10")
+            self.assertEqual(app.stat_link_val.cget("text"), "10")
+            self.assertEqual(app.stat_remux_val.cget("text"), "8 ready")
+            self.assertIn("0 B extra", app.stat_space_val.cget("text"))
+            self.assertIn("All Synced", app.btn_convert.cget("text"))
+            self.assertIn("All 10 clips", app.echo_banner_var.get())
 
             # Test minimum unmaximized size (840x540) across ALL 3 navigation pages
             root.geometry("840x540+0+0")
@@ -68,11 +103,14 @@ class TestGuiLayout(unittest.TestCase):
             app.append_date_var.set(False)
             self.assertEqual(app.title_preview_var.get(), "Ace.mp4")
 
-            # Verify collapsible details drawer keeps footer buttons visible
+            # Drawer starts collapsed; verify opening then closing keeps footer visible
+            self.assertFalse(app._details_open)
             app._toggle_details()
-            self._assert_footer_buttons_visible(root, app, "840x540-drawer-collapsed")
-            app._toggle_details()
+            self.assertTrue(app._details_open)
             self._assert_footer_buttons_visible(root, app, "840x540-drawer-open")
+            app._toggle_details()
+            self.assertFalse(app._details_open)
+            self._assert_footer_buttons_visible(root, app, "840x540-drawer-collapsed")
         finally:
             root.destroy()
 

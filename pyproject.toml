@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medal-to-echo"
-version = "1.0.0"
+version = "1.0.1"
 description = "Losslessly migrate Medal.tv clips to Echo (EchoClip) — preserving auto-clip titles, separated audio tracks, bookmarks, and tags."
 readme = "README.md"
 license = { text = "MIT" }

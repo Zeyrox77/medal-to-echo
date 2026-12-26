@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
-from .audio import SilenceCache, plan_audio_tracks, probe_streams, remux_to_echo_7tracks
+from .audio import SilenceCache, is_already_echo_7track, plan_audio_tracks, probe_streams, remux_to_echo_7tracks
 from .echo_meta import (
     copy_echo_clip_sidecars,
     link_or_copy_thumbnail,
@@ -215,6 +215,20 @@ def _plan_single_clip(
             except OSError:
                 pass
 
+        is_hardlinked = False
+        actual_extra_bytes = 0
+        if already_synced:
+            try:
+                is_hardlinked = os.path.samefile(clip.source_path, target_path)
+            except OSError:
+                is_hardlinked = False
+            if not is_hardlinked:
+                try:
+                    actual_extra_bytes = target_path.stat().st_size
+                except OSError:
+                    actual_extra_bytes = clip.size_bytes
+        is_echo_7track = bool(clip.probed_streams and is_already_echo_7track(clip.probed_streams))
+
         extra_bytes = 0 if already_synced else (clip.size_bytes if action == "copy" else 0)
         return ClipPlan(
             clip=clip,
@@ -227,6 +241,9 @@ def _plan_single_clip(
             slots=[],
             estimated_extra_bytes=extra_bytes,
             already_synced=already_synced,
+            is_hardlinked=is_hardlinked,
+            is_echo_7track=is_echo_7track,
+            actual_extra_bytes=actual_extra_bytes,
             warnings=warnings,
         )
 
@@ -302,6 +319,23 @@ def _plan_single_clip(
                     target_folder = entry.get("target_folder", target_folder)
                     action = "skip_synced"
 
+    is_hardlinked = False
+    actual_extra_bytes = 0
+    if already_synced:
+        try:
+            is_hardlinked = os.path.samefile(clip.source_path, target_path)
+        except OSError:
+            is_hardlinked = False
+        if not is_hardlinked:
+            try:
+                actual_extra_bytes = target_path.stat().st_size
+            except OSError:
+                actual_extra_bytes = clip.size_bytes
+    is_echo_7track = bool(
+        (clip.probed_streams and is_already_echo_7track(clip.probed_streams))
+        or (isinstance(entry, dict) and entry.get("action") in ("remux_copy", "remux_inplace_hardlink"))
+    )
+
     extra_bytes = _estimate_extra_bytes(action, clip.size_bytes, options.keep_inplace_backup)
 
     return ClipPlan(
@@ -315,6 +349,9 @@ def _plan_single_clip(
         slots=slots,
         estimated_extra_bytes=extra_bytes,
         already_synced=already_synced,
+        is_hardlinked=is_hardlinked,
+        is_echo_7track=is_echo_7track,
+        actual_extra_bytes=actual_extra_bytes,
         warnings=warnings,
     )
 
@@ -336,10 +373,26 @@ def _finalize_plans(
     summary = {
         **db_stats,
         "total": len(plans),
+        "pending": sum(1 for p in plans if not p.already_synced),
         "hardlink": sum(1 for p in plans if p.action == "hardlink"),
         "copy": sum(1 for p in plans if p.action == "copy"),
         "remux": sum(1 for p in plans if p.action in ("remux_copy", "remux_inplace_hardlink")),
         "synced": sum(1 for p in plans if p.action == "skip_synced"),
+        "synced_hardlink": sum(1 for p in plans if p.already_synced and p.is_hardlinked),
+        "synced_copy": sum(1 for p in plans if p.already_synced and not p.is_hardlinked),
+        "hardlink_total": sum(
+            1 for p in plans if (p.already_synced and p.is_hardlinked) or p.action in ("hardlink", "remux_inplace_hardlink")
+        ),
+        "echo_7track_synced": sum(1 for p in plans if p.already_synced and p.is_echo_7track),
+        "echo_7track_total": sum(1 for p in plans if p.is_echo_7track or p.needs_remux),
+        "saved_bytes": sum(p.clip.size_bytes for p in plans if p.already_synced and p.is_hardlinked),
+        "planned_saved_bytes": sum(
+            p.clip.size_bytes
+            for p in plans
+            if not p.already_synced and p.action in ("hardlink", "remux_inplace_hardlink")
+        ),
+        "actual_extra_bytes": sum(p.actual_extra_bytes for p in plans if p.already_synced),
+        "library_bytes": sum(p.clip.size_bytes for p in plans),
         "echo_existing": sum(1 for p in plans if p.clip.source_kind == "echo"),
         "with_bookmarks": sum(1 for p in plans if p.clip.bookmarks),
         "with_custom_title": sum(

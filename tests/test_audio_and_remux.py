@@ -479,6 +479,10 @@ class TestAudioAndRemux(unittest.TestCase):
 
                 plans2, summary2 = scan_and_plan(opts, do_probe=True)
                 self.assertEqual(summary2["synced"], 1)
+                self.assertEqual(summary2["synced_hardlink"], 1)
+                self.assertEqual(summary2["hardlink_total"], 1)
+                self.assertGreater(summary2["saved_bytes"], 0)
+                self.assertEqual(summary2["actual_extra_bytes"], 0)
                 self.assertEqual(plans2[0].action, "skip_synced")
 
             fake_settings = root / "settings.json"

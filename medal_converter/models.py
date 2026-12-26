@@ -81,6 +81,9 @@ class ClipPlan:
     slots: list[TrackSlotPlan] = field(default_factory=list)
     estimated_extra_bytes: int = 0
     already_synced: bool = False
+    is_hardlinked: bool = False
+    is_echo_7track: bool = False
+    actual_extra_bytes: int = 0
     warnings: list[str] = field(default_factory=list)
 
     @property

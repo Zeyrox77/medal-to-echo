@@ -131,6 +131,8 @@ def run_cli(argv: list[str] | None = None) -> int:
     if summary.get("echo_existing", 0) > 0:
         print(f"  Existing Echo : {summary['echo_existing']}")
     print(f"  Hardlink   : {summary['hardlink']}")
+    if summary.get("synced_hardlink", 0) > 0:
+        print(f"  Hardlinked : {summary['hardlink_total']} ({format_bytes(summary.get('saved_bytes', 0))} shared)")
     print(f"  Remux      : {summary['remux']}")
     print(f"  Synced     : {summary['synced']}")
     print(f"  Bookmarks  : {summary['with_bookmarks']}")
