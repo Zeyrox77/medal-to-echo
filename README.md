@@ -1,5 +1,6 @@
 # Medal → Echo
 
+[![Latest Release](https://img.shields.io/github/v/release/Zeyrox77/medal-to-echo?label=Release&color=4ade80)](https://github.com/Zeyrox77/medal-to-echo/releases/latest)
 [![CI](https://github.com/Zeyrox77/medal-to-echo/actions/workflows/ci.yml/badge.svg)](https://github.com/Zeyrox77/medal-to-echo/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6)
@@ -66,20 +67,26 @@ If you simply point Echo at your existing Medal folder, four things break:
 
 ### Requirements
 - **Windows 10 / 11**
-- **Python 3.11+** (tested on 3.11 and 3.13)
 - **Echo (EchoClip)** installed *(or FFmpeg/FFprobe on `PATH`)*
+- *(Optional)* **Python 3.11+** only if running from source
 
-### 1. Desktop GUI (Recommended)
+### 1. Standalone Windows `.exe` (Recommended — No Python Required)
+1. Open the **[Latest Release](https://github.com/Zeyrox77/medal-to-echo/releases/latest)** and download **`Medal-to-Echo.exe`**.
+2. Double-click **`Medal-to-Echo.exe`** to launch the desktop GUI.
+   > **SmartScreen note:** Because this open-source build is unsigned, Windows may display *"Windows protected your PC"*. Click **More info → Run anyway**. Every release binary is built transparently by GitHub Actions — you can verify its checksum against **`SHA256SUMS.txt`** on the release page.
+3. The fast read-only scan runs automatically. Review your clips, stats, and disk space meter.
+4. Click **`Test 1 Clip`** to convert a single clip and verify all 7 Echo `handler_name` tracks.
+5. Click **`Convert All`** to migrate your library with live `clips/s` & ETA.
+6. Click **`Switch Echo`** in the top banner (close Echo first) — revert anytime with **`Restore`**.
+
+### 2. Run from Source (Python 3.11+)
 Double-click **`Start_Medal_to_Echo.bat`**, or run:
 ```powershell
 python main.py
 ```
-1. The fast read-only scan runs automatically. Review your clips, stats, and disk space meter.
-2. Click **`Test 1 Clip`** to convert a single clip and verify all 7 Echo `handler_name` tracks.
-3. Click **`Convert All`** to migrate your library with live `clips/s` & ETA.
-4. Click **`Switch Echo`** in the top banner (close Echo first) — revert anytime with **`Restore`**.
 
-### 2. Command Line (CLI)
+### 3. Command Line (CLI)
+Works identically with either `Medal-to-Echo.exe` or `python main.py`:
 ```powershell
 # Fast read-only scan & preview
 python main.py --cli --scan
@@ -104,6 +111,13 @@ python main.py --cli --convert --no-existing-echo
 python main.py --cli --restore-backups
 python main.py --cli --clean-backups
 ```
+
+### Building the Windows `.exe` Locally
+```powershell
+pip install pyinstaller
+python scripts/build_exe.py
+```
+This generates `dist/Medal-to-Echo.exe` (with a multi-resolution icon and Windows version info) and `dist/SHA256SUMS.txt`.
 
 ---
 

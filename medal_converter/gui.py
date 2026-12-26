@@ -1765,7 +1765,18 @@ class MedalConverterApp:
             messagebox.showerror("Failed to Restore Echo Folder", str(exc))
 
 
+def _set_windows_app_id() -> None:
+    """Assign an explicit AppUserModelID so the EXE gets its own taskbar icon."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Zeyrox77.MedalToEcho")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def launch_gui(auto_scan: bool = True) -> None:
+    _set_windows_app_id()
     _enable_dpi_awareness()
     root = tk.Tk()
     MedalConverterApp(root, auto_scan=auto_scan)
